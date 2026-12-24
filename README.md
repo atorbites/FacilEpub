@@ -212,5 +212,18 @@ push a `main` (`.github/workflows/tests.yml`).
 
 ---
 
+## 📄 Licencia
+
+FacilEpub está licenciado bajo la **GNU Affero General Public License v3.0 (AGPL-3.0)**.
+Consulta el texto completo en [LICENSE](LICENSE).
+
+Copyright (C) 2025-2026 atorbites.
+
+Las dependencias mantienen sus propias licencias: PyMuPDF (AGPL-3.0 o licencia comercial de
+Artifex), EbookLib (AGPL-3.0), PySide6 (LGPL-3.0) y el resto de paquetes de
+`requirements.lock` (MIT/Apache-2.0).
+
+---
+
 Hecho con ❤️ para traducir documentos sin límites
 
