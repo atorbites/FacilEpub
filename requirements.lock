@@ -1,0 +1,23 @@
+# Entorno exacto con el que se probó FacilEpub (Python 3.12.10, Windows 11).
+# Generado con `pip freeze` el 2026-12-24.
+# Instalar con: pip install -r requirements.lock
+beautifulsoup4==4.10.0
+certifi==2026.2.25
+charset-normalizer==3.4.4
+customtkinter==5.2.2
+darkdetect==0.8.0
+deep-translator==1.11.4
+EbookLib==0.17.1
+idna==3.11
+langdetect==1.0.9
+lxml==6.0.2
+packaging==26.0
+PyMuPDF==1.27.1
+PySide6==6.10.2
+PySide6_Addons==6.10.2
+PySide6_Essentials==6.10.2
+requests==2.32.5
+shiboken6==6.10.2
+six==1.17.0
+soupsieve==2.8.3
+urllib3==2.6.3

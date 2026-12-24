@@ -44,6 +44,10 @@ python -m venv venv
 pip install -r requirements.txt
 ```
 
+> Requiere **Python 3.12** (probado con 3.12.10 en Windows 11). Las versiones de las
+> dependencias están fijadas en `requirements.txt`; para reproducir el entorno exacto
+> del autor puedes usar `pip install -r requirements.lock`.
+
 ---
 
 ## 🎯 Características
@@ -111,17 +115,21 @@ python -m src.main "documento.pdf"
 FacilEpub/
 ├── src/
 │   ├── main.py              # Punto de entrada
-│   ├── gui_pyside.py        # Interface gráfica
+│   ├── gui_pyside.py        # Interfaz gráfica
 │   ├── translator.py        # Motor de traducción
 │   ├── ollama_translator.py # Soporte Ollama
 │   ├── epub_handler.py      # Procesador EPUB
+│   ├── epub_viewer.py       # Visor EPUB
 │   └── pdf_handler.py       # Procesador PDF
-├── venv/                    # Entorno virtual Python
+├── tests/                   # Pruebas automáticas
+├── .github/workflows/       # Integración continua (GitHub Actions)
 ├── run_facilepub.bat        # Ejecutor rápido
-├── create_shortcut.bat      # Crear shortcut
-├── requirements.txt         # Dependencias
-├── OLLAMA_GUIDE.md         # Guía Ollama
-└── README.md               # Este archivo
+├── create_shortcut.bat      # Crear acceso directo
+├── requirements.txt         # Dependencias (versiones fijadas)
+├── requirements-dev.txt     # Dependencias de desarrollo (pytest)
+├── requirements.lock        # Entorno exacto reproducido
+├── OLLAMA_GUIDE.md          # Guía Ollama
+└── README.md                # Este archivo
 ```
 
 ---
@@ -134,10 +142,16 @@ FacilEpub/
 pip install -r requirements.txt
 ```
 
-### PySide6 no funciona
+### PySide6 no funciona / errores raros tras actualizar
+Las versiones están fijadas en `requirements.txt` (PySide6 6.10.2 es la versión
+probada con el parche de diálogos de Windows 11). Reinstala las dependencias
+fijadas:
 ```powershell
-pip install PySide6 --upgrade
+.\venv\Scripts\Activate.ps1
+pip install -r requirements.txt
 ```
+No uses `pip install PySide6 --upgrade`: versiones más nuevas pueden reintroducir
+el fallo del diálogo nativo descrito más abajo.
 
 ### Ollama no aparece en opciones
 - Asegúrate de ejecutar `ollama serve` en otra terminal
@@ -155,7 +169,7 @@ Suele pasar en redes compartidas (CGNAT), VPN o si otra aplicación usó la mism
 Es un fallo del **diálogo nativo de Windows** con PySide6 6.10 en Windows 11:
 el proceso muere en `ucrtbase.dll` (código `0xc0000409`) al abrir el explorador.
 FacilEpub ya usa el diálogo propio de Qt, que no pasa por el shell de Windows.
-Si reaparece tras actualizar dependencias: `pip install "PySide6<6.11"`.
+Si reaparece tras actualizar dependencias, reinstala la versión fijada: `pip install -r requirements.txt`.
 
 ### Aviso "No se pudo comprobar el editor" al abrir run_facilepub.bat
 Es el aviso estándar de Windows para un `.bat` sin firma digital (marca de
@@ -183,12 +197,18 @@ lanza a través de `cmd.exe`) o ejecuta `python -m src.main --gui`.
 ## 🔧 Desarrollo
 
 ```powershell
-# Ejecutar tests
+# Instalar dependencias de desarrollo (pytest)
+pip install -r requirements-dev.txt
+
+# Ejecutar las pruebas (también se pasan con: python -m unittest discover -s tests)
 python -m pytest
 
-# Compilar interfaz
-python -m py_compile src/*.py
+# Comprobar que todos los módulos compilan
+python -m compileall -q src
 ```
+
+Las pruebas están en `tests/` y GitHub Actions las ejecuta automáticamente en cada
+push a `main` (`.github/workflows/tests.yml`).
 
 ---
 
