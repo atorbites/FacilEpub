@@ -304,6 +304,11 @@ def set_google_rate_delay(delay_seconds: float):
     _google_rate_limiter.set_delay(GOOGLE_RATE_LIMIT_DELAY)
 
 
+def get_google_rate_delay() -> float:
+    """Devuelve el delay mínimo configurado actualmente para Google (segundos)."""
+    return GOOGLE_RATE_LIMIT_DELAY
+
+
 # ============================================================
 # CACHÉ DE TRADUCCIONES: Evita re-traducir textos ya procesados
 # ============================================================

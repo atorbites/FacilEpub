@@ -6,7 +6,9 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, QObject, Signal
 from PySide6.QtGui import QIcon, QColor
+import html
 import random
+import re
 import sys
 import threading
 import os
@@ -16,7 +18,13 @@ import subprocess
 from PySide6 import QtWidgets
 from bs4 import BeautifulSoup
 
-from .translator import translate_text_to_spanish, get_google_request_usage, set_google_rate_delay, GOOGLE_RATE_LIMIT_DELAY
+from .translator import (
+    translate_text_to_spanish,
+    get_google_request_usage,
+    set_google_rate_delay,
+    get_google_rate_delay,
+    GOOGLE_RATE_LIMIT_DELAY,
+)
 from .pdf_handler import extract_text_from_pdf
 from .epub_handler import translate_epub, create_epub_from_texts
 from .epub_viewer import extract_epub_content, get_epub_metadata
@@ -32,6 +40,95 @@ from langdetect import detect, LangDetectException
 # abrirse, incluso con un script mínimo. Por eso usamos siempre el diálogo
 # propio de Qt, que no pasa por el shell de Windows.
 FILE_DIALOG_OPTIONS = QFileDialog.Option.DontUseNativeDialog
+
+
+# ========== Utilidades de TOC y metadatos de EPUB ==========
+def get_epub_toc(book):
+    """Devuelve el TOC de un EpubBook sea cual sea la versión de ebooklib.
+
+    ebooklib 0.17.1 expone el atributo ``book.toc``; otras versiones ofrecen
+    ``get_toc()``. Se usa ``get_toc()`` si existe y se cae al atributo.
+    """
+    get_toc = getattr(book, 'get_toc', None)
+    if callable(get_toc):
+        try:
+            toc = get_toc()
+            if toc:
+                return toc
+        except Exception:
+            pass
+    return getattr(book, 'toc', None) or []
+
+
+def flatten_epub_toc(entries):
+    """Aplana el TOC (posiblemente anidado) a una lista de (título, href)."""
+    flat = []
+
+    def _walk(items):
+        for entry in items or []:
+            try:
+                if isinstance(entry, tuple) and len(entry) >= 2:
+                    link, children = entry[0], entry[1]
+                else:
+                    link, children = entry, None
+                title = getattr(link, 'title', str(link))
+                href = getattr(link, 'href', None)
+                flat.append((title, href))
+                if children:
+                    _walk(children)
+            except Exception:
+                continue
+
+    _walk(entries)
+    return flat
+
+
+def collect_text_chapter_titles(book):
+    """Títulos del TOC que apuntan a documentos con texto (para la UI)."""
+    chapter_titles = []
+    for title, href in flatten_epub_toc(get_epub_toc(book)):
+        if not href:
+            continue
+        fname = href.split('#')[0]
+        try:
+            item = book.get_item_with_href(fname)
+        except Exception:
+            item = None
+        if item is None:
+            for candidate in book.get_items_of_type(ebooklib.ITEM_DOCUMENT):
+                if (getattr(candidate, 'file_name', '') == fname
+                        or getattr(candidate, 'id', '') == fname):
+                    item = candidate
+                    break
+        if item is None:
+            continue
+        try:
+            content = item.get_content()
+            if isinstance(content, (bytes, bytearray)):
+                content = content.decode('utf-8', errors='ignore')
+            soup = BeautifulSoup(content, 'html.parser')
+            has_text = any(
+                node.get_text(strip=True)
+                for node in soup.find_all(['p', 'h1', 'h2', 'h3', 'li', 'blockquote'])
+            )
+            if has_text:
+                chapter_titles.append(title if title else fname)
+        except Exception:
+            continue
+    return chapter_titles
+
+
+def build_book_info_html(metadata: dict) -> str:
+    """Construye la línea de metadatos del visor con el texto escapado."""
+    title = html.escape(str(metadata.get('title', 'Unknown')))
+    info = f"<b>{title}</b>"
+    author = metadata.get('author')
+    if author and author != 'Unknown':
+        info += f" | {html.escape(str(author))}"
+    language = metadata.get('language')
+    if language and language != 'Unknown':
+        info += f" | {html.escape(str(language))}"
+    return info
 
 
 # ========== Language Detection and Character Counting ==========
@@ -234,55 +331,7 @@ class TranslatorWorker(threading.Thread):
                     chapter_titles = []
                     try:
                         book = epub.read_epub(str(input_path))
-                        toc = book.get_toc()
-                        def _flatten(entries, out):
-                            for e in entries:
-                                try:
-                                    if isinstance(e, tuple) and len(e) >= 2:
-                                        link = e[0]
-                                        title = getattr(link, 'title', str(link))
-                                        href = getattr(link, 'href', None)
-                                        out.append((title, href))
-                                        if len(e) > 1 and e[1]:
-                                            _flatten(e[1], out)
-                                    else:
-                                        link = e
-                                        title = getattr(link, 'title', str(link))
-                                        href = getattr(link, 'href', None)
-                                        out.append((title, href))
-                                except Exception:
-                                    continue
-                        flat = []
-                        _flatten(toc, flat)
-                        for title, href in flat:
-                            if not href:
-                                continue
-                            fname = href.split('#')[0]
-                            try:
-                                it = book.get_item_with_href(fname)
-                            except Exception:
-                                it = None
-                            if it is None:
-                                for d in book.get_items_of_type(ebooklib.ITEM_DOCUMENT):
-                                    if getattr(d, 'file_name', '') == fname or getattr(d, 'id', '') == fname:
-                                        it = d
-                                        break
-                            if it is None:
-                                continue
-                            try:
-                                c = it.get_content()
-                                if isinstance(c, (bytes, bytearray)):
-                                    c = c.decode('utf-8', errors='ignore')
-                                s = BeautifulSoup(c, 'html.parser')
-                                found = False
-                                for p in s.find_all(['p', 'h1', 'h2', 'h3', 'li', 'blockquote']):
-                                    if p.get_text(strip=True):
-                                        found = True
-                                        break
-                                if found:
-                                    chapter_titles.append(title if title else fname)
-                            except Exception:
-                                continue
+                        chapter_titles = collect_text_chapter_titles(book)
                     except Exception:
                         chapter_titles = []
 
@@ -425,11 +474,7 @@ class EPUBViewerWindow(QMainWindow):
         
         # Metadatos del libro
         info_layout = QHBoxLayout()
-        info_text = f"<b>{metadata.get('title', 'Unknown')}</b>"
-        if metadata.get('author') and metadata.get('author') != 'Unknown':
-            info_text += f" | {metadata.get('author')}"
-        if metadata.get('language') and metadata.get('language') != 'Unknown':
-            info_text += f" | {metadata.get('language')}"
+        info_text = build_book_info_html(metadata)
         info_label = QLabel(info_text)
         info_label.setStyleSheet("font-size: 12px; padding: 8px; background-color: #f0f0f0; border-radius: 4px;")
         info_layout.addWidget(info_label)
@@ -496,7 +541,7 @@ class EPUBViewerWindow(QMainWindow):
                 </style>
             </head>
             <body>
-                <h2>{title}</h2>
+                <h2>{html.escape(str(title))}</h2>
                 <hr>
                 {self.format_content_as_html(content)}
             </body>
@@ -531,28 +576,29 @@ class EPUBViewerWindow(QMainWindow):
         if not content:
             return "<p>Sin contenido disponible</p>"
         
-        # Escapar HTML especial
-        import html
+        # Escapar HTML especial (el módulo html se importa arriba)
         content = html.escape(content)
         
         # Reemplazar saltos de línea dobles con párrafos
-        lines = content.split('\n\n')
+        blocks = content.split('\n\n')
         paragraphs = []
         
-        for line in lines:
-            line = line.strip()
+        for raw_block in blocks:
+            line = raw_block.strip()
             if not line:
                 continue
             
-            # Detectar encabezados (líneas con = arriba y abajo)
-            if '=' in line:
-                paragraphs.append(f"<h3>{line.replace('=', '').strip()}</h3>")
+            # Encabezado principal: el extractor lo marca con líneas de '=' arriba
+            # y abajo. No se interpreta cualquier '=' (URLs, fórmulas...) como título.
+            heading_match = re.fullmatch(r'=+\n(.+?)\n=+', line, flags=re.DOTALL)
+            if heading_match:
+                paragraphs.append(f"<h3>{heading_match.group(1).strip()}</h3>")
             # Detectar citas
             elif line.startswith('&gt; '):
-                paragraphs.append(f"<blockquote>{line.replace('&gt; ', '')}</blockquote>")
-            # Detectar guiones (encabezados secundarios)
-            elif line.startswith('--- ') and line.endswith(' ---'):
-                title = line.replace('---', '').strip()
+                paragraphs.append(f"<blockquote>{line.removeprefix('&gt; ')}</blockquote>")
+            # Encabezados secundarios: '--- título ---'
+            elif line.startswith('--- ') and line.endswith(' ---') and '\n' not in line:
+                title = line[4:-4].strip()
                 paragraphs.append(f"<h4>{title}</h4>")
             else:
                 paragraphs.append(f"<p>{line}</p>")
@@ -862,14 +908,14 @@ class App(QMainWindow):
         # Control de velocidad (delay entre requests para Google)
         threads_ctrl_layout.addWidget(QLabel("Delay:"))
         self.rate_delay_spin = QSpinBox()
-        self.rate_delay_spin.setRange(1, 50)
-        self.rate_delay_spin.setValue(int(GOOGLE_RATE_LIMIT_DELAY * 10))
+        self.rate_delay_spin.setRange(100, 5000)
+        self.rate_delay_spin.setSingleStep(100)
+        self.rate_delay_spin.setValue(int(round(GOOGLE_RATE_LIMIT_DELAY * 1000)))
         self.rate_delay_spin.setSuffix(" ms")
-        self.rate_delay_spin.setSingleStep(1)
-        self.rate_delay_spin.setToolTip("Delay mínimo entre requests de Google (en décimas de segundo).\n"
-                                         "1 = 100ms (rápido, más riesgo de bloqueo)\n"
-                                         "6 = 600ms (recomendado)\n"
-                                         "10+ = 1s+ (muy conservador)")
+        self.rate_delay_spin.setToolTip("Delay mínimo entre peticiones a Google (en milisegundos).\n"
+                                         "100-300 = rápido (más riesgo de bloqueo)\n"
+                                         "600 = recomendado\n"
+                                         "1000+ = muy conservador")
         self.rate_delay_spin.valueChanged.connect(self._on_rate_delay_changed)
         threads_ctrl_layout.addWidget(self.rate_delay_spin)
         
@@ -1037,8 +1083,8 @@ class App(QMainWindow):
         self.log.append(message)
 
     def _on_rate_delay_changed(self, value):
-        """Aplica el delay seleccionado al rate limiter de Google."""
-        delay = value / 10.0  # décimas de segundo → segundos
+        """Aplica el delay seleccionado (ms) al rate limiter de Google."""
+        delay = value / 1000.0  # milisegundos → segundos
         set_google_rate_delay(delay)
         self.update_google_usage_label()
 
@@ -1046,7 +1092,7 @@ class App(QMainWindow):
         try:
             count, limit, date = get_google_request_usage()
             if hasattr(self, 'model_combo') and self.model_combo.currentText() == 'Google':
-                delay_ms = int(GOOGLE_RATE_LIMIT_DELAY * 1000)
+                delay_ms = int(round(get_google_rate_delay() * 1000))
                 self.google_usage_label.setText(
                     f"Google: {count} requests hoy ({date})\n"
                     f"Delay: {delay_ms}ms | Límite diario: {limit:,} chars"
@@ -1059,7 +1105,7 @@ class App(QMainWindow):
     def on_google_usage_update(self, count: int, limit: int, date: str):
         try:
             if hasattr(self, 'model_combo') and self.model_combo.currentText() == 'Google':
-                delay_ms = int(GOOGLE_RATE_LIMIT_DELAY * 1000)
+                delay_ms = int(round(get_google_rate_delay() * 1000))
                 self.google_usage_label.setText(
                     f"Google: {count} requests hoy ({date})\n"
                     f"Delay: {delay_ms}ms | Límite diario: {limit:,} chars"
@@ -1109,7 +1155,7 @@ class App(QMainWindow):
             'source_languages': source_langs,
             'ollama_model': self.ollama_qwen_model_combo.currentText() if model == "Ollama" else None,
             'max_workers': self.threads_spin.value(),
-            'google_rate_delay': self.rate_delay_spin.value() / 10.0 if hasattr(self, 'rate_delay_spin') else GOOGLE_RATE_LIMIT_DELAY
+            'google_rate_delay': self.rate_delay_spin.value() / 1000.0 if hasattr(self, 'rate_delay_spin') else get_google_rate_delay()
         }
 
         # persist preferences (includes model)
@@ -1134,6 +1180,7 @@ class App(QMainWindow):
                     QMessageBox.warning(self, "Modelo Ollama no instalado",
                                         f"El modelo '{selected_ollama_model}' no está instalado en Ollama. "
                                         "Por favor, descárgalo o selecciona otro modelo.")
+                    self.progress.setVisible(False)
                     self.translate_btn.setEnabled(True)
                     self.select_btn.setEnabled(True)
                     self.add_files_btn.setEnabled(True)
@@ -1820,7 +1867,7 @@ class App(QMainWindow):
                 # Cargar rate delay de Google
                 rate_delay = data.get('google_rate_delay', GOOGLE_RATE_LIMIT_DELAY)
                 if hasattr(self, 'rate_delay_spin'):
-                    self.rate_delay_spin.setValue(int(rate_delay * 10))
+                    self.rate_delay_spin.setValue(int(round(rate_delay * 1000)))
                     set_google_rate_delay(rate_delay)
                 custom_dirs = data.get('output_custom_dirs', [])
                 custom_enabled = data.get('output_custom_enabled', [])
@@ -1872,7 +1919,7 @@ class App(QMainWindow):
             data['output_same'] = bool(getattr(self, 'out_same_chk', QCheckBox()).isChecked())
             data['max_workers'] = self.threads_spin.value()
             if hasattr(self, 'rate_delay_spin'):
-                data['google_rate_delay'] = self.rate_delay_spin.value() / 10.0
+                data['google_rate_delay'] = self.rate_delay_spin.value() / 1000.0
             data['output_custom_dirs'] = [w[1].text().strip() for w in getattr(self, 'custom_dirs_widgets', [])]
             data['output_custom_enabled'] = [bool(w[0].isChecked()) for w in getattr(self, 'custom_dirs_widgets', [])]
 
