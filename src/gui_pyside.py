@@ -1,0 +1,1894 @@
+from PySide6.QtWidgets import (
+    QApplication, QWidget, QMainWindow, QFileDialog, QPushButton, QLabel,
+    QVBoxLayout, QHBoxLayout, QTextEdit, QProgressBar, QCheckBox,
+    QSplitter, QTextBrowser, QMessageBox, QAbstractItemView, QComboBox,
+    QTreeWidget, QTreeWidgetItem, QSpinBox
+)
+from PySide6.QtCore import Qt, QObject, Signal
+from PySide6.QtGui import QIcon, QColor
+import random
+import sys
+import threading
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from PySide6 import QtWidgets
+from bs4 import BeautifulSoup
+
+from .translator import translate_text_to_spanish, get_google_request_usage, set_google_rate_delay, GOOGLE_RATE_LIMIT_DELAY
+from .pdf_handler import extract_text_from_pdf
+from .epub_handler import translate_epub, create_epub_from_texts
+from .epub_viewer import extract_epub_content, get_epub_metadata
+from .ollama_translator import check_ollama_available, is_ollama_model_installed, get_ollama_model_vram_estimate, pull_ollama_model
+import ebooklib
+from ebooklib import epub
+from langdetect import detect, LangDetectException
+
+
+# ========== Diálogos de archivos ==========
+# En este equipo (Windows 11 26200 + PySide6 6.10.2) el diálogo nativo de
+# Windows hace crashear el proceso (ucrtbase.dll, código 0xc0000409) al
+# abrirse, incluso con un script mínimo. Por eso usamos siempre el diálogo
+# propio de Qt, que no pasa por el shell de Windows.
+FILE_DIALOG_OPTIONS = QFileDialog.Option.DontUseNativeDialog
+
+
+# ========== Language Detection and Character Counting ==========
+def detect_document_language(file_path: str) -> str:
+    """Detecta el idioma del documento. Mejora: lee más contenido para mejor precisión."""
+    try:
+        if file_path.lower().endswith('.pdf'):
+            pages = extract_text_from_pdf(file_path)
+            if pages:
+                # Leer hasta 10 páginas para mejor detección en PDFs
+                sample = ' '.join(pages[:min(10, len(pages))])
+            else:
+                return "Desconocido"
+        else:  # EPUB
+            try:
+                book = epub.read_epub(file_path)
+                items = [item for item in book.get_items_of_type(ebooklib.ITEM_DOCUMENT)]
+                texts = []
+                # Leer hasta 15 documentos para mejor detección de idioma
+                for item in items[:min(15, len(items))]:
+                    try:
+                        content = item.get_content()
+                        if isinstance(content, (bytes, bytearray)):
+                            try:
+                                content = content.decode('utf-8')
+                            except:
+                                content = content.decode('utf-8', errors='ignore')
+                        soup = BeautifulSoup(content, 'html.parser')
+                        text = soup.get_text()
+                        if text.strip():
+                            texts.append(text)
+                    except:
+                        continue
+                sample = ' '.join(texts)
+            except:
+                return "Desconocido"
+        
+        # Reducir requisito mínimo de caracteres para idiomas como japonés
+        if not sample or len(sample.strip()) < 30:
+            return "No determinado"
+        
+        lang_code = detect(sample)
+        lang_map = {
+            'en': 'English (EN)',
+            'es': 'Español (ES)',
+            'ja': '日本語 (JA)',
+            'zh-cn': '中文简化 (ZH)',
+            'zh-tw': '中文繁體 (ZH)',
+            'fr': 'Français (FR)',
+            'de': 'Deutsch (DE)',
+            'it': 'Italiano (IT)',
+            'pt': 'Português (PT)',
+            'ru': 'Русский (RU)',
+            'ko': '한국어 (KO)',
+            'ar': 'العربية (AR)',
+        }
+        return lang_map.get(lang_code, lang_code.upper())
+    except LangDetectException:
+        return "No determinado"
+    except Exception as e:
+        return "Error"
+
+
+def count_document_characters(file_path: str) -> int:
+    """Cuenta el total de caracteres en el documento."""
+    try:
+        if file_path.lower().endswith('.pdf'):
+            pages = extract_text_from_pdf(file_path)
+            total_text = ' '.join(pages)
+        else:  # EPUB
+            try:
+                book = epub.read_epub(file_path)
+                items = [item for item in book.get_items_of_type(ebooklib.ITEM_DOCUMENT)]
+                texts = []
+                for item in items:
+                    try:
+                        content = item.get_content().decode('utf-8', errors='ignore')
+                        soup = BeautifulSoup(content, 'html.parser')
+                        text = soup.get_text()
+                        texts.append(text)
+                    except:
+                        continue
+                total_text = ' '.join(texts)
+            except:
+                return 0
+        return len(total_text)
+    except Exception:
+        return 0
+
+
+def format_char_count(count: int) -> str:
+    """Formatea el contador de caracteres."""
+    if count == 0:
+        return "0 chr"
+    elif count < 1000:
+        return f"{count} chr"
+    elif count < 1000000:
+        return f"{count / 1000:.1f}K chr"
+    else:
+        return f"{count / 1000000:.1f}M chr"
+
+
+def estimate_google_request_usage(char_count: int) -> str:
+    """Estimación aproximada de solicitudes Google necesarias para el documento."""
+    if char_count <= 0:
+        return "0 solicitudes"
+    # Google Translate suele limitar cada petición a ~5000 caracteres; usar un margen conservador.
+    requests = max(1, (char_count + 4999) // 5000)
+    return f"≈{requests} solicitudes"
+
+
+class WorkerSignals(QObject):
+    log = Signal(str, str)  # message, color
+    progress = Signal(object)  # payload: {'index':int,'percent':int} or {'index':int,'chapter':int,'percent':int}
+    chapters = Signal(object)  # payload: {'index': int, 'chapters': [titles]}
+    preview = Signal(object)  # payload dict with original and translations
+    usage = Signal(int, int, str)  # count, limit, date
+    thread_status = Signal(dict)  # payload: {'id': int, 'status': str, 'model': str, 'elapsed': float}
+    finished = Signal(str)  # output path or message
+    epub_viewer = Signal(dict)  # payload: {'book_title': str, 'chapters': list, 'metadata': dict, 'file_path': str}
+
+
+class TranslatorWorker(threading.Thread):
+    def __init__(self, files, options, signals: WorkerSignals):
+        super().__init__()
+        # files: list of paths to process
+        raw_files = files if isinstance(files, (list, tuple)) else [files]
+        self.files = []
+        seen_files = set()
+        for f in raw_files:
+            try:
+                p = Path(f).resolve()
+                if p not in seen_files:
+                    seen_files.add(p)
+                    self.files.append(f)
+            except:
+                self.files.append(f)
+        self.options = options
+        self.signals = signals
+        self._stop_event = threading.Event()
+
+    def cancel(self):
+        self._stop_event.set()
+
+    def run(self):
+        try:
+            for idx, file in enumerate(self.files, start=1):
+                if self._stop_event.is_set():
+                    self.signals.log.emit("Cancelled by user.", "red")
+                    break
+
+                input_path = Path(file)
+                output_filename = f"{input_path.stem}_es.epub"
+                # determine output directories for this file based on options
+                out_dirs = []
+                if self.options.get('output_same', True):
+                    out_dirs.append(str(input_path.parent))
+                custom_dirs = self.options.get('output_custom_dirs', []) or []
+                custom_enabled = self.options.get('output_custom_enabled', []) or []
+                for d, en in zip(custom_dirs, custom_enabled):
+                    if en and d:
+                        out_dirs.append(d)
+                # make unique and keep order by resolving paths
+                seen_paths = set()
+                uniq_out_paths = []
+                for d in out_dirs:
+                    if not d: continue
+                    try:
+                        p = Path(d).resolve()
+                        if p not in seen_paths:
+                            seen_paths.add(p)
+                            uniq_out_paths.append(p)
+                    except Exception:
+                        continue
+                ext = input_path.suffix.lower()
+
+                def logger(msg):
+                    self.signals.log.emit(msg, "black")
+
+                def thread_status_cb(data):
+                    self.signals.thread_status.emit(data)
+
+                self.signals.thread_status.emit({'status': 'clear'})
+                # Emit per-document progress start (0)
+                self.signals.progress.emit(0)
+                self.signals.log.emit(f"Processing ({idx}/{len(self.files)}): {input_path.name}", "black")
+
+                model = self.options.get('model', 'Google')
+                
+                # Aplicar rate delay configurado para Google
+                if model == 'Google':
+                    rate_delay = self.options.get('google_rate_delay', GOOGLE_RATE_LIMIT_DELAY)
+                    set_google_rate_delay(rate_delay)
+                
+                source_language = self.options.get('source_languages', {}).get(file, "English")
+                self.signals.log.emit(f"Starting translation for {input_path.name}...", "blue")
+
+                if ext == '.epub':
+                    # build chapter list from EPUB TOC (only textual chapters) and emit to GUI
+                    chapter_titles = []
+                    try:
+                        book = epub.read_epub(str(input_path))
+                        toc = book.get_toc()
+                        def _flatten(entries, out):
+                            for e in entries:
+                                try:
+                                    if isinstance(e, tuple) and len(e) >= 2:
+                                        link = e[0]
+                                        title = getattr(link, 'title', str(link))
+                                        href = getattr(link, 'href', None)
+                                        out.append((title, href))
+                                        if len(e) > 1 and e[1]:
+                                            _flatten(e[1], out)
+                                    else:
+                                        link = e
+                                        title = getattr(link, 'title', str(link))
+                                        href = getattr(link, 'href', None)
+                                        out.append((title, href))
+                                except Exception:
+                                    continue
+                        flat = []
+                        _flatten(toc, flat)
+                        for title, href in flat:
+                            if not href:
+                                continue
+                            fname = href.split('#')[0]
+                            try:
+                                it = book.get_item_with_href(fname)
+                            except Exception:
+                                it = None
+                            if it is None:
+                                for d in book.get_items_of_type(ebooklib.ITEM_DOCUMENT):
+                                    if getattr(d, 'file_name', '') == fname or getattr(d, 'id', '') == fname:
+                                        it = d
+                                        break
+                            if it is None:
+                                continue
+                            try:
+                                c = it.get_content()
+                                if isinstance(c, (bytes, bytearray)):
+                                    c = c.decode('utf-8', errors='ignore')
+                                s = BeautifulSoup(c, 'html.parser')
+                                found = False
+                                for p in s.find_all(['p', 'h1', 'h2', 'h3', 'li', 'blockquote']):
+                                    if p.get_text(strip=True):
+                                        found = True
+                                        break
+                                if found:
+                                    chapter_titles.append(title if title else fname)
+                            except Exception:
+                                continue
+                    except Exception:
+                        chapter_titles = []
+
+                    # emit chapter structure so GUI can create bars
+                    try:
+                        self.signals.chapters.emit({'index': idx-1, 'chapters': chapter_titles})
+                    except Exception:
+                        pass
+
+                    # progress callback that receives (chapter_idx, processed, total, 
+                    #                                  total_processed_global, total_nodes_all_chapters,
+                    #                                  current_chapter_num, total_chapters)
+                    def epub_progress_cb(chapter_idx, processed, total, 
+                                        total_processed_global, total_nodes_all_chapters,
+                                        current_chapter_num, total_chapters):
+                        try:
+                            # chapter-level progress: (processed in this chapter / total in this chapter)
+                            chapter_pct = int(processed / total * 100) if total else 0
+                            self.signals.progress.emit({'index': idx-1, 'chapter': chapter_idx, 'percent': chapter_pct})
+                            
+                            # file-level progress: TRUE global progress (total / total_all)
+                            file_pct = int(total_processed_global / total_nodes_all_chapters * 100) if total_nodes_all_chapters else 0
+                            self.signals.progress.emit({'index': idx-1, 'percent': file_pct})
+                        except Exception:
+                            pass
+
+                    if not uniq_out_paths:
+                        logger("No valid output directory specified.")
+                        continue
+
+                    # Translate once to the first directory
+                    first_dir = uniq_out_paths[0]
+                    first_dir.mkdir(parents=True, exist_ok=True)
+                    first_out_path = first_dir / output_filename
+                    
+                    translate_epub(
+                        str(input_path), 
+                        str(first_out_path), 
+                        logger=logger, 
+                        progress_callback=epub_progress_cb, 
+                        thread_status_callback=thread_status_cb,
+                        stop_event=self._stop_event, 
+                        model=model, 
+                        source_language=source_language,
+                        max_workers=self.options.get('max_workers')
+                    )
+                    self.signals.log.emit(f"Saved: {first_out_path}", "green")
+
+                    # Copy to additional directories
+                    for i in range(1, len(uniq_out_paths)):
+                        other_dir = uniq_out_paths[i]
+                        other_dir.mkdir(parents=True, exist_ok=True)
+                        other_path = other_dir / output_filename
+                        shutil.copy2(first_out_path, other_path)
+                        self.signals.log.emit(f"Saved: {other_path}", "green")
+
+                    if model == 'Google':
+                        self.signals.usage.emit(*get_google_request_usage())
+                    # mark document done
+                    self.signals.progress.emit({'index': idx-1, 'percent': 100})
+
+                elif ext == '.pdf':
+                    logger("Extracting text from PDF...")
+                    pages = extract_text_from_pdf(str(input_path))
+                    if not pages:
+                        raise ValueError("Could not extract text from PDF")
+                    logger(f"Extracted {len(pages)} pages")
+
+                    # translate with progress callback and stop_event
+                    # unified dict format like EPUB: {'index': idx, 'percent': pct}
+                    def progress_cb(processed, total):
+                        pct = int(processed / total * 100) if total else 0
+                        self.signals.progress.emit({'index': idx-1, 'percent': pct})
+
+                    translated = translate_text_to_spanish(
+                        pages,
+                        logger=logger,
+                        progress_callback=progress_cb,
+                        status_callback=thread_status_cb,
+                        stop_event=self._stop_event,
+                        model=model,
+                        source_language=source_language,
+                        max_workers=self.options.get('max_workers')
+                    )
+
+                    # Note: global deduplication of pages was removed by user request.
+
+                    if not uniq_out_paths:
+                        logger("No valid output directory specified.")
+                        continue
+
+                    first_dir = uniq_out_paths[0]
+                    first_dir.mkdir(parents=True, exist_ok=True)
+                    first_out_path = first_dir / output_filename
+                    create_epub_from_texts(translated, input_path.stem, str(first_out_path), logger=logger)
+                    self.signals.log.emit(f"Saved: {first_out_path}", "green")
+
+                    # Copy to other directories
+                    for i in range(1, len(uniq_out_paths)):
+                        other_dir = uniq_out_paths[i]
+                        other_dir.mkdir(parents=True, exist_ok=True)
+                        other_path = other_dir / output_filename
+                        shutil.copy2(first_out_path, other_path)
+                        self.signals.log.emit(f"Saved: {other_path}", "green")
+
+                    if model == 'Google':
+                        self.signals.usage.emit(*get_google_request_usage())
+                    self.signals.progress.emit({'index': idx-1, 'percent': 100})
+
+                else:
+                    logger("Unsupported file type")
+
+            # finished processing batch
+            self.signals.finished.emit("batch_done")
+
+        except Exception as e:
+            self.signals.log.emit(f"Error: {e}", "red")
+            self.signals.finished.emit("")
+
+
+class EPUBViewerWindow(QMainWindow):
+    """Ventana independiente para visualizar el contenido de un EPUB."""
+    
+    def __init__(self, book_title, chapters, metadata, file_path):
+        super().__init__()
+        self.book_title = book_title
+        self.chapters = chapters
+        self.metadata = metadata
+        self.file_path = file_path
+        self.current_chapter = 0
+        
+        # Configurar ventana
+        self.setWindowTitle(f"EPUB Viewer - {book_title}")
+        self.resize(1000, 700)
+        
+        # Crear interfaz
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        
+        # Metadatos del libro
+        info_layout = QHBoxLayout()
+        info_text = f"<b>{metadata.get('title', 'Unknown')}</b>"
+        if metadata.get('author') and metadata.get('author') != 'Unknown':
+            info_text += f" | {metadata.get('author')}"
+        if metadata.get('language') and metadata.get('language') != 'Unknown':
+            info_text += f" | {metadata.get('language')}"
+        info_label = QLabel(info_text)
+        info_label.setStyleSheet("font-size: 12px; padding: 8px; background-color: #f0f0f0; border-radius: 4px;")
+        info_layout.addWidget(info_label)
+        layout.addLayout(info_layout)
+        
+        # Selector de capítulos
+        nav_layout = QHBoxLayout()
+        nav_layout.addWidget(QLabel("Capítulo:"))
+        
+        self.chapter_combo = QComboBox()
+        for i, (title, _) in enumerate(chapters):
+            self.chapter_combo.addItem(title, i)
+        self.chapter_combo.currentIndexChanged.connect(self.on_chapter_changed)
+        nav_layout.addWidget(self.chapter_combo, stretch=1)
+        
+        # Botones de navegación
+        self.prev_btn = QPushButton("← Anterior")
+        self.prev_btn.clicked.connect(self.show_previous_chapter)
+        nav_layout.addWidget(self.prev_btn)
+        
+        self.next_btn = QPushButton("Siguiente →")
+        self.next_btn.clicked.connect(self.show_next_chapter)
+        nav_layout.addWidget(self.next_btn)
+        
+        layout.addLayout(nav_layout)
+        
+        # Área de texto para el contenido
+        self.content_display = QTextEdit()
+        self.content_display.setReadOnly(True)
+        self.content_display.setStyleSheet("QTextEdit { font-family: 'Segoe UI', Arial; font-size: 11pt; line-height: 1.6; }")
+        layout.addWidget(self.content_display)
+        
+        # Barra de estado
+        status_layout = QHBoxLayout()
+        self.status_label = QLabel("")
+        status_layout.addWidget(self.status_label)
+        status_layout.addStretch()
+        layout.addLayout(status_layout)
+        
+        # Mostrar primer capítulo
+        self.show_chapter(0)
+    
+    def on_chapter_changed(self, index):
+        """Llamado cuando cambia el capítulo en el combo."""
+        chapter_idx = self.chapter_combo.currentData()
+        if chapter_idx is not None:
+            self.show_chapter(chapter_idx)
+    
+    def show_chapter(self, chapter_idx):
+        """Muestra un capítulo específico."""
+        if 0 <= chapter_idx < len(self.chapters):
+            self.current_chapter = chapter_idx
+            title, content = self.chapters[chapter_idx]
+            
+            # Mostrar contenido con formato
+            display_html = f"""
+            <html>
+            <head>
+                <style>
+                    body {{ font-family: 'Segoe UI', Arial; font-size: 11pt; line-height: 1.6; margin: 20px; }}
+                    h1, h2, h3 {{ color: #333; margin-top: 20px; margin-bottom: 10px; }}
+                    p {{ margin-bottom: 10px; text-align: justify; }}
+                    blockquote {{ margin-left: 20px; border-left: 3px solid #ccc; padding-left: 10px; color: #666; }}
+                </style>
+            </head>
+            <body>
+                <h2>{title}</h2>
+                <hr>
+                {self.format_content_as_html(content)}
+            </body>
+            </html>
+            """
+            self.content_display.setHtml(display_html)
+            
+            # Actualizar estado
+            self.status_label.setText(f"Capítulo {chapter_idx + 1} de {len(self.chapters)}")
+            
+            # Actualizar botones
+            self.prev_btn.setEnabled(chapter_idx > 0)
+            self.next_btn.setEnabled(chapter_idx < len(self.chapters) - 1)
+            
+            # Actualizar combo sin triggerear el evento
+            self.chapter_combo.blockSignals(True)
+            self.chapter_combo.setCurrentIndex(chapter_idx)
+            self.chapter_combo.blockSignals(False)
+    
+    def show_previous_chapter(self):
+        """Muestra el capítulo anterior."""
+        if self.current_chapter > 0:
+            self.show_chapter(self.current_chapter - 1)
+    
+    def show_next_chapter(self):
+        """Muestra el siguiente capítulo."""
+        if self.current_chapter < len(self.chapters) - 1:
+            self.show_chapter(self.current_chapter + 1)
+    
+    def format_content_as_html(self, content):
+        """Formatea el contenido de texto como HTML."""
+        if not content:
+            return "<p>Sin contenido disponible</p>"
+        
+        # Escapar HTML especial
+        import html
+        content = html.escape(content)
+        
+        # Reemplazar saltos de línea dobles con párrafos
+        lines = content.split('\n\n')
+        paragraphs = []
+        
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            
+            # Detectar encabezados (líneas con = arriba y abajo)
+            if '=' in line:
+                paragraphs.append(f"<h3>{line.replace('=', '').strip()}</h3>")
+            # Detectar citas
+            elif line.startswith('&gt; '):
+                paragraphs.append(f"<blockquote>{line.replace('&gt; ', '')}</blockquote>")
+            # Detectar guiones (encabezados secundarios)
+            elif line.startswith('--- ') and line.endswith(' ---'):
+                title = line.replace('---', '').strip()
+                paragraphs.append(f"<h4>{title}</h4>")
+            else:
+                paragraphs.append(f"<p>{line}</p>")
+        
+        return '\n'.join(paragraphs)
+
+
+class App(QMainWindow):
+    analysis_finished = Signal(object, str)
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("FacilEpub - PySide6")
+        self.resize(1000, 700)
+        
+        # Lista para guardar referencias de ventanas abiertas (evitar garbage collection)
+        self.epub_viewers = []
+        self.current_worker = None
+
+        central = QWidget()
+        self.setCentralWidget(central)
+
+        main_layout = QVBoxLayout(central)
+
+        top_split = QSplitter(Qt.Horizontal)
+
+        left_col = QWidget()
+        left_layout = QVBoxLayout(left_col)
+
+        self.file_label = QLabel("No file selected")
+        left_layout.addWidget(self.file_label)
+
+        # Buttons for batch selection
+        btns_row = QHBoxLayout()
+        btns_row.setSpacing(2)
+        self.add_files_btn = QPushButton("Add Files")
+        self.add_files_btn.setMaximumHeight(25)
+        self.add_files_btn.clicked.connect(self.add_files)
+        self.add_folder_btn = QPushButton("Add Folder")
+        self.add_folder_btn.setMaximumHeight(25)
+        self.add_folder_btn.clicked.connect(self.add_folder)
+        btns_row.addWidget(self.add_files_btn)
+        btns_row.addWidget(self.add_folder_btn)
+        left_layout.addLayout(btns_row)
+
+        self.select_btn = QPushButton("Seleccionar archivo")
+        self.select_btn.clicked.connect(self.select_file)
+        left_layout.addWidget(self.select_btn)
+
+        self.translate_btn = QPushButton("Traducir")
+        self.translate_btn.setEnabled(False)
+        self.translate_btn.clicked.connect(self.start_translation)
+        left_layout.addWidget(self.translate_btn)
+
+        # Preview button (appears between Traducir and Cancelar)
+        self.preview_btn = QPushButton("Previsualizar")
+        self.preview_btn.setEnabled(False)
+        self.preview_btn.setToolTip("Traducir un fragmento de muestra con todos los motores")
+        self.preview_btn.clicked.connect(self.start_preview)
+        left_layout.addWidget(self.preview_btn)
+
+        self.cancel_btn = QPushButton("Cancelar")
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self.cancel_translation)
+        left_layout.addWidget(self.cancel_btn)
+
+        # Options
+        self.chk_remove_blank = QCheckBox("Eliminar páginas en blanco")
+        left_layout.addWidget(self.chk_remove_blank)
+
+        # Output directory manager
+        out_label = QLabel("Salida de archivos:")
+        left_layout.addWidget(out_label)
+
+        self.out_same_chk = QCheckBox("Guardar en mismo directorio (añade _es)")
+        self.out_same_chk.setChecked(True)
+        left_layout.addWidget(self.out_same_chk)
+
+        # up to 3 custom dirs: checkbox + lineedit + browse
+        self.custom_dirs_widgets = []  # list of tuples (chk, edit, btn)
+        for i in range(3):
+            row = QHBoxLayout()
+            chk = QCheckBox(f"Usar carpeta {i+1}")
+            edit = QtWidgets.QLineEdit()
+            edit.setPlaceholderText('Ruta carpeta de salida...')
+            browse = QPushButton('...')
+            def make_browse(e=edit):
+                return lambda: self.browse_output_dir(e)
+            browse.clicked.connect(make_browse(edit))
+            row.addWidget(chk)
+            row.addWidget(edit, stretch=1)
+            row.addWidget(browse)
+            left_layout.addLayout(row)
+            self.custom_dirs_widgets.append((chk, edit, browse))
+
+        # Selector de modelo de traducción (debajo de opciones)
+        model_row = QHBoxLayout()
+        model_row.setSpacing(3)
+        self.model_label = QLabel("Modelo:")
+        self.model_combo = QComboBox()
+        
+        # Check if Ollama is available
+        try:
+            from .ollama_translator import check_ollama_available
+            ollama_available = check_ollama_available()
+            if ollama_available:
+                self.model_combo.addItems(["Ollama", "Google", "LibreTranslate", "Argos"])
+                self.model_combo.setToolTip("Ollama (local) recomendado para mejor calidad. Google como fallback.")
+            else:
+                self.model_combo.addItems(["Google", "LibreTranslate", "Argos"])
+                self.model_combo.setToolTip("Ollama no encontrado. Inicia con: ollama serve")
+        except Exception:
+            self.model_combo.addItems(["Google", "LibreTranslate", "Argos"])
+            self.model_combo.setToolTip("Selecciona el motor de traducción")
+        
+        model_row.addWidget(self.model_label)
+        model_row.addWidget(self.model_combo, stretch=1)
+
+        # Configure button for selected model
+        self.configure_model_btn = QPushButton("⚙")
+        self.configure_model_btn.setMaximumWidth(35)
+        self.configure_model_btn.setToolTip("Configurar URL de Ollama u otras opciones")
+        self.configure_model_btn.clicked.connect(self.configure_model)
+        model_row.addWidget(self.configure_model_btn)
+
+        left_layout.addLayout(model_row)
+
+        # --- Ollama specific options (initially hidden) ---
+        self.ollama_options_widget = QWidget()
+        self.ollama_options_layout = QVBoxLayout(self.ollama_options_widget)
+        self.ollama_options_layout.setContentsMargins(0, 0, 0, 0)
+        
+        self.ollama_status_label = QLabel("Ollama: No conectado")
+        self.ollama_status_label.setStyleSheet("font-weight: bold;")
+        self.ollama_options_layout.addWidget(self.ollama_status_label)
+
+        ollama_model_selection_layout = QHBoxLayout()
+        ollama_model_selection_layout.addWidget(QLabel("Modelo Qwen:"))
+        self.ollama_qwen_model_combo = QComboBox()
+        self.ollama_qwen_model_combo.addItems(["qwen2.5:7b", "qwen2.5:14b"]) # 7b as default
+        self.ollama_qwen_model_combo.setToolTip("Selecciona el modelo Qwen para Ollama. 14b es más grande y requiere más VRAM.")
+        ollama_model_selection_layout.addWidget(self.ollama_qwen_model_combo, stretch=1)
+        self.ollama_options_layout.addLayout(ollama_model_selection_layout)
+
+        # Labels and buttons for qwen2.5:14b
+        ollama_14b_layout = QHBoxLayout()
+        self.ollama_qwen_14b_status_label = QLabel("qwen2.5:14b: No instalado (VRAM: ~16-20GB)")
+        self.ollama_qwen_14b_status_label.setStyleSheet("color: red;")
+        self.ollama_qwen_14b_download_btn = QPushButton("Descargar 14b")
+        self.ollama_qwen_14b_download_btn.clicked.connect(lambda: self.download_ollama_model("qwen2.5:14b"))
+        self.ollama_qwen_14b_download_btn.setMaximumWidth(120)
+        ollama_14b_layout.addWidget(self.ollama_qwen_14b_status_label)
+        ollama_14b_layout.addWidget(self.ollama_qwen_14b_download_btn)
+        self.ollama_options_layout.addLayout(ollama_14b_layout)
+
+        # Labels and buttons for qwen2.5:7b
+        ollama_7b_layout = QHBoxLayout()
+        self.ollama_qwen_7b_status_label = QLabel("qwen2.5:7b: No instalado (VRAM: ~8-10GB)")
+        self.ollama_qwen_7b_status_label.setStyleSheet("color: red;")
+        self.ollama_qwen_7b_download_btn = QPushButton("Descargar 7b")
+        self.ollama_qwen_7b_download_btn.clicked.connect(lambda: self.download_ollama_model("qwen2.5:7b"))
+        self.ollama_qwen_7b_download_btn.setMaximumWidth(120)
+        ollama_7b_layout.addWidget(self.ollama_qwen_7b_status_label)
+        ollama_7b_layout.addWidget(self.ollama_qwen_7b_download_btn)
+        self.ollama_options_layout.addLayout(ollama_7b_layout)
+
+        left_layout.addWidget(self.ollama_options_widget)
+        self.ollama_options_widget.hide() # Initially hidden
+
+        # --- End Ollama specific options ---
+
+        self.google_usage_label = QLabel("")
+        self.google_usage_label.setWordWrap(True)
+        self.google_usage_label.setStyleSheet("color: gray; font-size: 11px;")
+        left_layout.addWidget(self.google_usage_label)
+
+        self.model_combo.currentTextChanged.connect(self.update_google_usage_label)
+        self.model_combo.currentTextChanged.connect(self.update_ollama_ui) # Connect to new slot
+
+        left_layout.addStretch()
+
+        top_split.addWidget(left_col)
+        top_split.setSizes([200, 600])  # Panel izquierdo más estrecho
+
+
+        # Eliminar vista previa y expandir items destacados
+        # mid_col eliminado, lista de items ocupa más espacio
+
+        right_col = QWidget()
+        right_layout = QVBoxLayout(right_col)
+        right_layout.addWidget(QLabel("Archivos detectados y procesables"))
+        self.move_up_btn = QPushButton()
+        self.move_up_btn.setMaximumWidth(30)
+        self.move_up_btn.setMaximumHeight(24)
+        up_icon = QIcon.fromTheme("go-up")
+        if not up_icon.isNull():
+            self.move_up_btn.setIcon(up_icon)
+        else:
+            self.move_up_btn.setText("↑")
+        self.move_up_btn.setToolTip("Subir archivo seleccionado")
+        self.move_up_btn.clicked.connect(self.move_selected_up)
+        self.move_down_btn = QPushButton()
+        self.move_down_btn.setMaximumWidth(30)
+        self.move_down_btn.setMaximumHeight(24)
+        down_icon = QIcon.fromTheme("go-down")
+        if not down_icon.isNull():
+            self.move_down_btn.setIcon(down_icon)
+        else:
+            self.move_down_btn.setText("↓")
+        self.move_down_btn.setToolTip("Bajar archivo seleccionado")
+        self.move_down_btn.clicked.connect(self.move_selected_down)
+        self.sort_btn = QPushButton()
+        self.sort_btn.setMaximumWidth(30)
+        self.sort_btn.setMaximumHeight(24)
+        az_icon = QIcon.fromTheme("format-justify-fill")
+        if not az_icon.isNull():
+            self.sort_btn.setIcon(az_icon)
+        else:
+            self.sort_btn.setText("A-Z")
+        self.sort_btn.setToolTip("Ordenar alfabéticamente (A-Z)")
+        self.sort_btn.clicked.connect(self.sort_items)
+        self.remove_btn = QPushButton()
+        self.remove_btn.setMaximumWidth(30)
+        self.remove_btn.setMaximumHeight(24)
+        rem_icon = QIcon.fromTheme("edit-delete")
+        if not rem_icon.isNull():
+            self.remove_btn.setIcon(rem_icon)
+        else:
+            self.remove_btn.setText("Remover")
+        self.remove_btn.setToolTip("Remover archivo(s) seleccionados")
+        self.remove_btn.clicked.connect(self.remove_selected_files)
+        self.read_epub_btn = QPushButton()
+        self.read_epub_btn.setMaximumWidth(30)
+        self.read_epub_btn.setMaximumHeight(24)
+        read_icon = QIcon.fromTheme("document-open")
+        if not read_icon.isNull():
+            self.read_epub_btn.setIcon(read_icon)
+        else:
+            self.read_epub_btn.setText("📖")
+        self.read_epub_btn.setToolTip("Ver contenido del EPUB")
+        self.read_epub_btn.clicked.connect(self.open_epub_viewer)
+        btn_col = QVBoxLayout()
+        btn_col.setSpacing(2)
+        btn_col.addWidget(self.move_up_btn)
+        btn_col.addWidget(self.move_down_btn)
+        btn_col.addWidget(self.sort_btn)
+        btn_col.addWidget(self.remove_btn)
+        btn_col.addWidget(self.read_epub_btn)
+        btn_col.addStretch()
+        list_row = QHBoxLayout()
+        list_row.setSpacing(2)
+        self.doc_tree = QTreeWidget()
+        self.doc_tree.setColumnCount(4)
+        self.doc_tree.setHeaderLabels(['Archivo', 'Idioma | Caracteres', 'Progreso', 'Estado'])
+        self.doc_tree.setColumnWidth(0, 240)
+        self.doc_tree.setColumnWidth(1, 200)
+        self.doc_tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.doc_tree.setUniformRowHeights(False)
+        list_row.addWidget(self.doc_tree, stretch=1)
+        list_row.addLayout(btn_col)
+        right_layout.addLayout(list_row)
+        # keep references to progress bars per file and per chapter
+        self.doc_progress_bars = []
+        self.chapter_progress_bars = {}
+        self.file_paths = []
+        # track progress status for each file for global aggregation
+        self.file_progress_status = {}  # {idx: {'percent': int, 'status': str}}
+        top_split.addWidget(right_col)
+
+        main_layout.addWidget(top_split)
+
+        # Progress and logs
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setVisible(False)
+        main_layout.addWidget(self.progress)
+
+        # Bottom area split: Log and Thread Status
+        bottom_splitter = QSplitter(Qt.Horizontal)
+        
+        # Log side
+        log_container = QWidget()
+        log_vbox = QVBoxLayout(log_container)
+        log_vbox.setContentsMargins(0, 0, 0, 0)
+        log_vbox.addWidget(QLabel("Registro de Actividad"))
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+        log_vbox.addWidget(self.log)
+        
+        # Thread status side
+        thread_container = QWidget()
+        thread_vbox = QVBoxLayout(thread_container)
+        thread_vbox.setContentsMargins(0, 0, 0, 0)
+        thread_vbox.addWidget(QLabel("Estado de Bloques (Pendientes / Traducidos)"))
+        
+        # Control de hilos manual
+        threads_ctrl_layout = QHBoxLayout()
+        threads_ctrl_layout.addWidget(QLabel("Hilos máx:"))
+        self.threads_spin = QSpinBox()
+        self.threads_spin.setRange(1, 20)
+        self.threads_spin.setValue(2)
+        self.threads_spin.setToolTip("Controla cuántos bloques se traducen simultáneamente.\n"
+                                      "Google: recomendado 1-2 para evitar bloqueos.\n"
+                                      "Ollama: 1 (recursos locales).")
+        threads_ctrl_layout.addWidget(self.threads_spin)
+        
+        # Control de velocidad (delay entre requests para Google)
+        threads_ctrl_layout.addWidget(QLabel("Delay:"))
+        self.rate_delay_spin = QSpinBox()
+        self.rate_delay_spin.setRange(1, 50)
+        self.rate_delay_spin.setValue(int(GOOGLE_RATE_LIMIT_DELAY * 10))
+        self.rate_delay_spin.setSuffix(" ms")
+        self.rate_delay_spin.setSingleStep(1)
+        self.rate_delay_spin.setToolTip("Delay mínimo entre requests de Google (en décimas de segundo).\n"
+                                         "1 = 100ms (rápido, más riesgo de bloqueo)\n"
+                                         "6 = 600ms (recomendado)\n"
+                                         "10+ = 1s+ (muy conservador)")
+        self.rate_delay_spin.valueChanged.connect(self._on_rate_delay_changed)
+        threads_ctrl_layout.addWidget(self.rate_delay_spin)
+        
+        threads_ctrl_layout.addStretch()
+        thread_vbox.addLayout(threads_ctrl_layout)
+
+        self.thread_tree = QTreeWidget()
+        self.thread_tree.setColumnCount(3)
+        self.thread_tree.setHeaderLabels(["Bloque", "Modelo", "Estado / Tiempo"])
+        self.thread_tree.setColumnWidth(0, 280)
+        self.thread_tree.setColumnWidth(1, 120)
+        self.thread_tree.setUniformRowHeights(False)
+        self.thread_tree.setAlternatingRowColors(True)
+        thread_vbox.addWidget(self.thread_tree)
+        self.thread_items = {}      # chunk_id -> QTreeWidgetItem
+        self._completed_count = 0   # cuántos items completados (para ordenar)
+        self._total_chunks = 0      # total de chunks registrados
+
+        bottom_splitter.addWidget(log_container)
+        bottom_splitter.addWidget(thread_container)
+        main_layout.addWidget(bottom_splitter, stretch=1)
+
+        self.signals = WorkerSignals()
+        self.signals.log.connect(self.append_log)
+        self.signals.progress.connect(self.on_progress)
+        self.signals.chapters.connect(self.on_chapters)
+        self.signals.finished.connect(self.on_finished)
+        self.signals.preview.connect(self.show_preview_dialog)
+        self.signals.usage.connect(self.on_google_usage_update)
+        self.signals.thread_status.connect(self.update_thread_status)
+        self.signals.epub_viewer.connect(self.show_epub_viewer_window)
+        self.analysis_finished.connect(self._apply_analysis)
+
+        # load preferences
+        self.config_path = Path.home() / '.facilepub_config.json'
+        self.load_preferences()
+        self.update_google_usage_label()
+
+        self.input_file = None
+
+    def _apply_analysis(self, item, text):
+        try:
+            item.setText(1, text)
+        except RuntimeError:
+            pass
+
+    def update_thread_status(self, data):
+        """Panel unificado: todos los bloques en una sola lista.
+        Orden: ✅ Completados (arriba) → 🔄 En progreso → ⏳ Pendientes (abajo).
+        Auto-scroll para mantener visible la zona de actividad."""
+        status = data.get('status')
+        
+        # --- LIMPIAR ---
+        if status == 'clear':
+            self.thread_tree.clear()
+            self.thread_items = {}
+            self._completed_count = 0
+            self._total_chunks = 0
+            return
+        
+        # --- REGISTRO DE CHUNKS: poblar lista única (todos como pendientes) ---
+        if status == 'register_chunks':
+            self.thread_tree.clear()
+            self.thread_items = {}
+            self._completed_count = 0
+            
+            chunks = data.get('chunks', [])
+            model = data.get('model', '')
+            self._total_chunks = len(chunks)
+            
+            for chunk in chunks:
+                chunk_id = chunk['id']
+                preview = chunk.get('text_preview', '')
+                char_count = chunk.get('char_count', 0)
+                item_count = chunk.get('item_count', 0)
+                
+                item = QTreeWidgetItem(self.thread_tree)
+                item.setText(0, f"Bloque #{chunk_id}  «{preview}»")
+                item.setText(1, f"{item_count} textos, {char_count} chars")
+                item.setText(2, "⏳ Pendiente")
+                item.setToolTip(0, f"ID: {chunk_id}\nModelo: {model}\nTextos: {item_count}\nCaracteres: {char_count}\nVista previa: {preview}")
+                item.setData(0, Qt.UserRole, chunk_id)  # guardar ID para búsqueda inversa
+                
+                self.thread_items[chunk_id] = item
+            
+            # Auto-scroll al tope (todos pendientes)
+            self.thread_tree.scrollToTop()
+            return
+        
+        # --- EN PROGRESO: colorear y reordenar detrás de completados ---
+        if status == 'running':
+            chunk_id = data.get('id')
+            item = self.thread_items.get(chunk_id)
+            if item:
+                item.setText(2, "🔄 En progreso...")
+                item.setForeground(2, QColor("#E67E22"))  # naranja
+                # Mover detrás del último completado (si no está ya ahí)
+                self._move_item_to_group(item, after_completed=True)
+                self._scroll_to_action()
+            return
+        
+        # --- FINALIZADO: mover al tope (zona de completados) ---
+        if status == 'finished':
+            chunk_id = data.get('id')
+            item = self.thread_items.get(chunk_id)
+            if item:
+                elapsed = data.get('elapsed', 0)
+                is_error = data.get('error', False)
+                
+                if is_error:
+                    status_text = f"⚠️ Error ({elapsed:.1f}s)"
+                    item.setForeground(2, QColor("#E74C3C"))  # rojo
+                else:
+                    status_text = f"✅ Listo ({elapsed:.1f}s)"
+                    item.setForeground(2, QColor("#27AE60"))  # verde
+                
+                item.setText(2, status_text)
+                
+                # Mover al tope de la zona de completados
+                self._move_item_to_group(item, after_completed=False, is_finished=True)
+                self._completed_count += 1
+                self._scroll_to_action()
+            return
+    
+    def _move_item_to_group(self, item, after_completed=False, is_finished=False):
+        """Reordena un item dentro de la lista unificada.
+        - Si is_finished: lo mueve al índice 0 (tope de completados).
+        - Si after_completed: lo mueve justo después del último completado.
+        """
+        root = self.thread_tree.invisibleRootItem()
+        current_idx = -1
+        for i in range(root.childCount()):
+            if root.child(i) is item:
+                current_idx = i
+                break
+        if current_idx < 0:
+            return
+        
+        taken = root.takeChild(current_idx)
+        
+        if is_finished:
+            # Insertar al principio (tope de completados)
+            root.insertChild(0, taken)
+        elif after_completed:
+            # Insertar justo después del último completado
+            target = self._completed_count
+            if target > root.childCount():
+                target = root.childCount()
+            root.insertChild(target, taken)
+    
+    def _scroll_to_action(self):
+        """Auto-scroll para mostrar el primer item no completado (zona de acción)."""
+        root = self.thread_tree.invisibleRootItem()
+        for i in range(root.childCount()):
+            item = root.child(i)
+            text = item.text(2)
+            if "Listo" not in text and "Error" not in text:
+                # Este es el primer item no completado — hacerlo visible
+                self.thread_tree.scrollToItem(item, QAbstractItemView.PositionAtCenter)
+                return
+        # Si todos están completados, scroll al final
+        if root.childCount() > 0:
+            self.thread_tree.scrollToBottom()
+    def append_log(self, message, color="black"):
+        self.log.append(message)
+
+    def _on_rate_delay_changed(self, value):
+        """Aplica el delay seleccionado al rate limiter de Google."""
+        delay = value / 10.0  # décimas de segundo → segundos
+        set_google_rate_delay(delay)
+        self.update_google_usage_label()
+
+    def update_google_usage_label(self):
+        try:
+            count, limit, date = get_google_request_usage()
+            if hasattr(self, 'model_combo') and self.model_combo.currentText() == 'Google':
+                delay_ms = int(GOOGLE_RATE_LIMIT_DELAY * 1000)
+                self.google_usage_label.setText(
+                    f"Google: {count} requests hoy ({date})\n"
+                    f"Delay: {delay_ms}ms | Límite diario: {limit:,} chars"
+                )
+            else:
+                self.google_usage_label.setText("")
+        except Exception:
+            self.google_usage_label.setText("")
+
+    def on_google_usage_update(self, count: int, limit: int, date: str):
+        try:
+            if hasattr(self, 'model_combo') and self.model_combo.currentText() == 'Google':
+                delay_ms = int(GOOGLE_RATE_LIMIT_DELAY * 1000)
+                self.google_usage_label.setText(
+                    f"Google: {count} requests hoy ({date})\n"
+                    f"Delay: {delay_ms}ms | Límite diario: {limit:,} chars"
+                )
+            else:
+                self.google_usage_label.setText("")
+        except Exception:
+            self.google_usage_label.setText("")
+
+    def select_file(self):
+        fname, _ = QFileDialog.getOpenFileName(
+            self, "Seleccionar archivo", os.getcwd(),
+            "EPUB/PDF (*.epub *.pdf)", options=FILE_DIALOG_OPTIONS
+        )
+        if not fname:
+            return
+        # set single selection as a convenience and also add to list
+        self.add_file_to_list(fname)
+        self.file_label.setText(f"Selected: {os.path.basename(fname)}")
+        # enable preview when at least one file
+        if self.file_paths:
+            self.preview_btn.setEnabled(True)
+
+    def start_translation(self):
+        # gather files from list widget
+        files = list(self.file_paths)
+        if not files:
+            QMessageBox.warning(self, "Aviso", "No hay archivos en la lista")
+            return
+
+        # build output dirs options
+        custom_dirs = [w[1].text().strip() for w in self.custom_dirs_widgets]
+        custom_enabled = [w[0].isChecked() for w in self.custom_dirs_widgets]
+
+        # Cache de idiomas detectados para no repetir el proceso pesado en el worker
+        source_langs = {p: self.doc_tree.topLevelItem(i).text(1).split('|')[0].strip() 
+                       for i, p in enumerate(self.file_paths)}
+
+        model = self.model_combo.currentText() if hasattr(self, 'model_combo') else 'Google'
+
+        options = {
+            'remove_blank': self.chk_remove_blank.isChecked(),
+            'model': model,
+            'output_same': self.out_same_chk.isChecked(),
+            'output_custom_dirs': custom_dirs,
+            'output_custom_enabled': custom_enabled,
+            'source_languages': source_langs,
+            'ollama_model': self.ollama_qwen_model_combo.currentText() if model == "Ollama" else None,
+            'max_workers': self.threads_spin.value(),
+            'google_rate_delay': self.rate_delay_spin.value() / 10.0 if hasattr(self, 'rate_delay_spin') else GOOGLE_RATE_LIMIT_DELAY
+        }
+
+        # persist preferences (includes model)
+        self.save_preferences()
+
+        self.progress.setVisible(True)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.translate_btn.setEnabled(False)
+        self.select_btn.setEnabled(False)
+        self.add_files_btn.setEnabled(False)
+        self.add_folder_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(True)
+
+        # initialize progress tracking for all files
+        self.file_progress_status = {i: {'percent': 0, 'status': 'En espera'} for i in range(len(files))}
+
+        if model == "Ollama":
+            try:
+                selected_ollama_model = options['ollama_model']
+                if not is_ollama_model_installed(selected_ollama_model):
+                    QMessageBox.warning(self, "Modelo Ollama no instalado",
+                                        f"El modelo '{selected_ollama_model}' no está instalado en Ollama. "
+                                        "Por favor, descárgalo o selecciona otro modelo.")
+                    self.translate_btn.setEnabled(True)
+                    self.select_btn.setEnabled(True)
+                    self.add_files_btn.setEnabled(True)
+                    self.add_folder_btn.setEnabled(True)
+                    self.cancel_btn.setEnabled(False)
+                    return
+            except Exception as e:
+                self.signals.log.emit(f"Error verificando modelo Ollama: {e}", "red")
+                QMessageBox.critical(self, "Error de Ollama", "No se pudo verificar el estado de Ollama. Asegúrate de que esté corriendo.")
+                self.on_finished("") # Reset UI state
+                return
+        self.worker = TranslatorWorker(files, options, self.signals)
+        self.worker.start()
+
+        # store reference for cancellation
+        self.current_worker = self.worker
+
+    def on_finished(self, output_path):
+        self.progress.setVisible(False)
+        self.translate_btn.setEnabled(True)
+        self.select_btn.setEnabled(True)
+        self.add_files_btn.setEnabled(True)
+        self.add_folder_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(False)
+        if output_path:
+            msg = "¡Lista procesada! Traducción completada con éxito. Tus libros ahora hablan español. 📚✨"
+            QMessageBox.information(self, "FacilEpub", msg)
+            self.signals.log.emit(msg, "green")
+        else:
+            self.signals.log.emit("Proceso terminado con errores.", "red")
+
+        # clear current worker
+        self.current_worker = None
+    def sort_items(self):
+        self.file_paths.sort(key=lambda x: x.lower())
+        self.refresh_doc_tree()
+
+    def on_progress(self, payload):
+        # unified handler for dict payloads from both EPUB and PDF
+        try:
+            if not isinstance(payload, dict):
+                # fallback for legacy int (shouldn't happen now)
+                self.progress.setValue(int(payload))
+                return
+
+            idx = int(payload.get('index', 0))
+            pct = int(payload.get('percent', 0))
+
+            # update progress tracking for this file
+            if idx in self.file_progress_status:
+                self.file_progress_status[idx]['percent'] = pct
+                self.file_progress_status[idx]['status'] = 'Completado' if pct >= 100 else f'{pct}% Traduciendo'
+
+            # chapter-level update (EPUB only)
+            if 'chapter' in payload:
+                ch = int(payload.get('chapter', 0))
+                try:
+                    bars = self.chapter_progress_bars.get(idx, [])
+                    if 0 <= ch < len(bars):
+                        bars[ch].setValue(pct)
+                        item = self.doc_tree.topLevelItem(idx)
+                        if item and item.childCount() > ch:
+                            child = item.child(ch)
+                            if child:
+                                # State shows: chapter progress and completion indicator
+                                status_text = f"{pct}% {'✓' if pct >= 100 else '↻'}"
+                                child.setText(3, status_text)
+                except Exception:
+                    pass
+
+            # file-level update (both EPUB and PDF)
+            try:
+                if 0 <= idx < len(self.doc_progress_bars):
+                    self.doc_progress_bars[idx].setValue(pct)
+                    item = self.doc_tree.topLevelItem(idx)
+                    if item:
+                        status = self.file_progress_status.get(idx, {}).get('status', 'En espera')
+                        item.setText(3, status)
+            except Exception:
+                pass
+
+            # calculate and update global progress bar as average of all files
+            try:
+                if self.file_progress_status:
+                    total_pct = sum(f['percent'] for f in self.file_progress_status.values())
+                    avg_pct = int(total_pct / len(self.file_progress_status))
+                    self.progress.setValue(avg_pct)
+            except Exception:
+                pass
+
+        except Exception:
+            return
+
+    def cancel_translation(self):
+        if hasattr(self, 'current_worker') and self.current_worker:
+            self.current_worker.cancel()
+            self.signals.log.emit("Cancel requested...", "red")
+            # Re-enable buttons if translation was cancelled
+            self.translate_btn.setEnabled(True)
+            self.select_btn.setEnabled(True)
+            self.add_files_btn.setEnabled(True)
+            self.add_folder_btn.setEnabled(True)
+            if self.model_combo.currentText() == "Ollama":
+                self.ollama_qwen_model_combo.setEnabled(True)
+                self.ollama_qwen_14b_download_btn.setEnabled(True)
+                self.ollama_qwen_7b_download_btn.setEnabled(True)
+            self.cancel_btn.setEnabled(False)
+
+    # batch helpers
+    def update_ollama_ui(self, current_text):
+        if current_text == "Ollama":
+            self.ollama_options_widget.show()
+            self.check_ollama_models_status()
+            # Forzar 1 solo hilo para Ollama local
+            self.threads_spin.setValue(1)
+            self.threads_spin.setEnabled(False)
+        else:
+            self.ollama_options_widget.hide()
+            self.threads_spin.setEnabled(True)
+            if self.threads_spin.value() == 1:
+                self.threads_spin.setValue(8) # Restaurar default para nubes
+
+    def check_ollama_models_status(self):
+        # This function will run in a separate thread to avoid blocking the UI
+        def _check():
+            try:
+                ollama_available = check_ollama_available()
+                if ollama_available:
+                    self.signals.log.emit("Ollama server is running.", "blue")
+                    self.ollama_status_label.setText("Ollama: Conectado")
+                    self.ollama_status_label.setStyleSheet("font-weight: bold; color: green;")
+                else:
+                    self.signals.log.emit("Ollama server not found. Please ensure 'ollama serve' is running.", "red")
+                    self.ollama_status_label.setText("Ollama: No conectado")
+                    self.ollama_status_label.setStyleSheet("font-weight: bold; color: red;")
+                    # Disable model selection and download buttons if Ollama is not running
+                    self.ollama_qwen_model_combo.setEnabled(False)
+                    self.ollama_qwen_14b_download_btn.setEnabled(False)
+                    self.ollama_qwen_7b_download_btn.setEnabled(False)
+                    return
+
+                self.ollama_qwen_model_combo.setEnabled(True)
+
+                # Check qwen2.5:14b
+                model_14b = "qwen2.5:14b"
+                is_14b_installed = is_ollama_model_installed(model_14b)
+                vram_14b = get_ollama_model_vram_estimate(model_14b)
+                self.ollama_qwen_14b_status_label.setText(f"{model_14b}: {'Instalado' if is_14b_installed else 'No instalado'} (VRAM: {vram_14b})")
+                self.ollama_qwen_14b_status_label.setStyleSheet(f"color: {'green' if is_14b_installed else 'red'};")
+                self.ollama_qwen_14b_download_btn.setText("Actualizar 14b" if is_14b_installed else "Descargar 14b")
+                self.ollama_qwen_14b_download_btn.setEnabled(True)
+
+                # Check qwen2.5:7b
+                model_7b = "qwen2.5:7b"
+                is_7b_installed = is_ollama_model_installed(model_7b)
+                vram_7b = get_ollama_model_vram_estimate(model_7b)
+                self.ollama_qwen_7b_status_label.setText(f"{model_7b}: {'Instalado' if is_7b_installed else 'No instalado'} (VRAM: {vram_7b})")
+                self.ollama_qwen_7b_status_label.setStyleSheet(f"color: {'green' if is_7b_installed else 'red'};")
+                self.ollama_qwen_7b_download_btn.setText("Actualizar 7b" if is_7b_installed else "Descargar 7b")
+                self.ollama_qwen_7b_download_btn.setEnabled(True)
+
+                # Set default Qwen model if only one is installed, or if neither, default to 7b
+                if is_7b_installed and not is_14b_installed:
+                    self.ollama_qwen_model_combo.setCurrentText(model_7b)
+                elif is_14b_installed and not is_7b_installed:
+                    self.ollama_qwen_model_combo.setCurrentText(model_14b)
+                # If both are installed, keep current selection or default to 7b if no selection was made before.
+                # If neither installed, default to 7b in combo box (already set by addItems)
+
+            except Exception as e:
+                self.signals.log.emit(f"Error checking Ollama models: {e}", "red")
+                self.ollama_status_label.setText("Ollama: Error de conexión")
+                self.ollama_status_label.setStyleSheet("font-weight: bold; color: red;")
+                self.ollama_qwen_model_combo.setEnabled(False)
+                self.ollama_qwen_14b_download_btn.setEnabled(False)
+                self.ollama_qwen_7b_download_btn.setEnabled(False)
+
+        threading.Thread(target=_check, daemon=True).start()
+
+    def download_ollama_model(self, model_name: str):
+        self.signals.log.emit(f"Iniciando descarga de modelo Ollama: {model_name}. Esto puede tardar...", "blue")
+        # Disable buttons during download
+        self.ollama_qwen_14b_download_btn.setEnabled(False)
+        self.ollama_qwen_7b_download_btn.setEnabled(False)
+        self.ollama_qwen_model_combo.setEnabled(False)
+
+        def _download():
+            try:
+                success = pull_ollama_model(model_name, logger=lambda msg: self.signals.log.emit(msg, "blue"))
+                if success:
+                    self.signals.log.emit(f"Modelo {model_name} descargado exitosamente.", "green")
+                else:
+                    self.signals.log.emit(f"Fallo la descarga del modelo {model_name}.", "red")
+            except Exception as e:
+                self.signals.log.emit(f"Error durante la descarga de {model_name}: {e}", "red")
+            finally:
+                # Re-enable buttons and update status after download
+                self.check_ollama_models_status()
+                self.ollama_qwen_model_combo.setEnabled(True)
+
+        threading.Thread(target=_download, daemon=True).start()
+
+    def add_files(self):
+        fnames, _ = QFileDialog.getOpenFileNames(
+            self, "Add files", os.getcwd(),
+            "EPUB/PDF (*.epub *.pdf)", options=FILE_DIALOG_OPTIONS
+        )
+        for f in fnames:
+            self.add_file_to_list(f)
+
+    def add_folder(self):
+        folder = QFileDialog.getExistingDirectory(
+            self, "Select folder", os.getcwd(),
+            options=QFileDialog.Option.ShowDirsOnly | FILE_DIALOG_OPTIONS
+        )
+        if not folder:
+            return
+        for root, _, files in os.walk(folder):
+            for name in files:
+                if name.lower().endswith(('.epub', '.pdf')):
+                    self.add_file_to_list(os.path.join(root, name))
+
+    def add_file_to_list(self, path):
+        # avoid duplicates
+        if path in self.file_paths:
+            return
+        self.file_paths.append(path)
+        # enable translate once we have at least one file
+        if self.file_paths:
+            self.translate_btn.setEnabled(True)
+            self.preview_btn.setEnabled(True)
+        try:
+            self.refresh_doc_tree()
+        except Exception:
+            pass
+    def remove_selected_files(self):
+        selected = self.doc_tree.selectedItems()
+        if not selected:
+            return
+        rows = sorted({self.doc_tree.indexOfTopLevelItem(item) for item in selected}, reverse=True)
+        for r in rows:
+            if 0 <= r < len(self.file_paths):
+                del self.file_paths[r]
+        # disable translate/preview if empty
+        if not self.file_paths:
+            self.translate_btn.setEnabled(False)
+            self.preview_btn.setEnabled(False)
+        try:
+            self.refresh_doc_tree()
+        except Exception:
+            pass
+
+    def browse_output_dir(self, edit_widget: QtWidgets.QLineEdit):
+        folder = QFileDialog.getExistingDirectory(
+            self, 'Seleccionar carpeta de salida', os.getcwd(),
+            options=QFileDialog.Option.ShowDirsOnly | FILE_DIALOG_OPTIONS
+        )
+        if folder:
+            edit_widget.setText(folder)
+
+    def refresh_doc_tree(self):
+        """Rebuild the document progress tree to match the current file order."""
+        try:
+            self.doc_tree.clear()
+            self.doc_progress_bars = []
+            self.chapter_progress_bars = {}
+            
+            # Optimizamos: No detectamos idioma aquí de forma síncrona para evitar lag en la UI
+            # En su lugar, se podría usar un QThread pequeño para llenar estos datos poco a poco
+            for i, path in enumerate(self.file_paths):
+                item = QTreeWidgetItem(self.doc_tree)
+                item.setData(0, Qt.UserRole, path)
+
+                filename = os.path.basename(path)
+                parent_dir = os.path.dirname(path)
+                parent_name = os.path.basename(parent_dir)
+                display_path = f"{parent_name}/\n{filename}"
+                item.setText(0, display_path)
+                item.setText(1, "Pendiente de análisis...")
+
+                item.setText(3, 'En espera')
+
+                pb = QProgressBar()
+                pb.setRange(0, 100)
+                pb.setValue(0)
+                pb.setTextVisible(True)
+                self.doc_tree.setItemWidget(item, 2, pb)
+                self.doc_progress_bars.append(pb)
+                
+                # Ejecutar análisis en hilo separado para no congelar la UI
+                def analyze_and_update(p=path, it=item):
+                    try:
+                        lang = detect_document_language(p)
+                        char_count = count_document_characters(p)
+                        est = estimate_google_request_usage(char_count)
+                        self.analysis_finished.emit(it, f"{lang} | {format_char_count(char_count)}\n{est}")
+                    except:
+                        self.analysis_finished.emit(it, "Error en análisis")
+                
+                import threading
+                threading.Thread(target=analyze_and_update, daemon=True).start()
+
+        except Exception:
+            pass
+
+    def on_chapters(self, payload):
+        """Create child rows per chapter when worker emits chapter list."""
+        try:
+            if not isinstance(payload, dict):
+                return
+            idx = int(payload.get('index', 0))
+            chapters = payload.get('chapters', []) or []
+            # ensure top-level exists
+            if idx < 0 or idx >= self.doc_tree.topLevelItemCount():
+                return
+            parent = self.doc_tree.topLevelItem(idx)
+            # clear existing children
+            for _ in range(parent.childCount()):
+                parent.removeChild(parent.child(0))
+            bars = []
+            for ci, title in enumerate(chapters):
+                child = QTreeWidgetItem(parent)
+                child.setText(0, title if title else f"Chapter {ci+1}")
+                child.setText(3, 'En espera')
+                pb = QProgressBar()
+                pb.setRange(0, 100)
+                pb.setValue(0)
+                pb.setTextVisible(True)
+                self.doc_tree.setItemWidget(child, 2, pb)
+                bars.append(pb)
+            self.chapter_progress_bars[idx] = bars
+        except Exception:
+            pass
+
+    def move_selected_up(self):
+        selected = self.doc_tree.selectedItems()
+        if not selected:
+            return
+        rows = sorted({self.doc_tree.indexOfTopLevelItem(item) for item in selected})
+        for row in rows:
+            if row == 0:
+                continue
+            self.file_paths[row-1], self.file_paths[row] = self.file_paths[row], self.file_paths[row-1]
+        self.refresh_doc_tree()
+
+    def move_selected_down(self):
+        selected = self.doc_tree.selectedItems()
+        if not selected:
+            return
+        rows = sorted({self.doc_tree.indexOfTopLevelItem(item) for item in selected}, reverse=True)
+        count = len(self.file_paths)
+        for row in rows:
+            if row >= count-1:
+                continue
+            self.file_paths[row], self.file_paths[row+1] = self.file_paths[row+1], self.file_paths[row]
+        self.refresh_doc_tree()
+
+    # --- Preview logic ---
+    def get_preview_text(self, file_path: str) -> str:
+        """Extract a sample of ~2 pages of text from the file between 20% and 80% of its length."""
+        try:
+            if file_path.lower().endswith('.pdf'):
+                pages = extract_text_from_pdf(file_path)
+                if not pages:
+                    return ''
+                total = len(pages)
+                start_min = max(0, int(total * 0.2))
+                start_max = max(start_min, int(total * 0.8) - 1)
+                start = random.randint(start_min, start_max) if start_max >= start_min else start_min
+                # take two pages (or up to available)
+                sel = []
+                sel.append(pages[start])
+                if start + 1 < total:
+                    sel.append(pages[start + 1])
+                return '\n\n'.join(sel)
+
+            # EPUB: concatenate paragraphs across documents
+            book = epub.read_epub(file_path)
+            paras = []
+            for item in book.get_items_of_type(ebooklib.ITEM_DOCUMENT):
+                try:
+                    content = item.get_content()
+                    if isinstance(content, (bytes, bytearray)):
+                        try:
+                            content = content.decode('utf-8')
+                        except Exception:
+                            # fallback decoding
+                            content = content.decode('utf-8', errors='ignore')
+                    soup = BeautifulSoup(content, 'html.parser')
+                except Exception as e:
+                    # try a best-effort fallback
+                    try:
+                        raw = item.get_content()
+                        if isinstance(raw, (bytes, bytearray)):
+                            raw = raw.decode('utf-8', errors='ignore')
+                        # strip tags crudely
+                        import re
+                        text_only = re.sub(r'<[^>]+>', '\n', raw)
+                        for line in text_only.splitlines():
+                            s = line.strip()
+                            if s:
+                                paras.append(s)
+                        continue
+                    except Exception:
+                        self.signals.log.emit(f"Warning: could not parse item in EPUB: {e}", "red")
+                        continue
+                # collect visible paragraph-like elements
+                for p in soup.find_all(['p', 'li', 'blockquote']):
+                    txt = p.get_text(strip=True)
+                    if txt:
+                        paras.append(txt)
+            if not paras:
+                # fallback: try to extract any text from the book items
+                try:
+                    all_text = []
+                    for item in book.get_items_of_type(ebooklib.ITEM_DOCUMENT):
+                        c = item.get_content()
+                        if isinstance(c, (bytes, bytearray)):
+                            try:
+                                c = c.decode('utf-8')
+                            except Exception:
+                                c = c.decode('utf-8', errors='ignore')
+                        import re
+                        text_only = re.sub(r'<[^>]+>', '\n', c)
+                        for line in text_only.splitlines():
+                            s = line.strip()
+                            if s:
+                                all_text.append(s)
+                    paras = all_text
+                except Exception as e:
+                    self.signals.log.emit(f"Preview EPUB fallback failed: {e}", "red")
+                    return ''
+            if not paras:
+                return ''
+            total = len(paras)
+            start_min = max(0, int(total * 0.2))
+            start_max = max(start_min, int(total * 0.8) - 1)
+            start = random.randint(start_min, start_max) if start_max >= start_min else start_min
+            # accumulate paragraphs until approx char limit
+            sel = []
+            chars = 0
+            limit = 3500  # approx two pages
+            idx = start
+            while idx < total and chars < limit:
+                sel.append(paras[idx])
+                chars += len(paras[idx])
+                idx += 1
+            return '\n\n'.join(sel)
+        except Exception as e:
+            self.signals.log.emit(f"Preview extraction error: {e}", "red")
+            return ''
+
+    def start_preview(self):
+        # choose file: selected item if any, else first in list
+        sel = self.doc_tree.selectedItems()
+        if sel:
+            file_path = sel[0].data(0, Qt.UserRole)
+        elif self.file_paths:
+            file_path = self.file_paths[0]
+        else:
+            QMessageBox.warning(self, "Aviso", "No hay archivos para previsualizar")
+            return
+
+        preview_text = self.get_preview_text(file_path)
+        if not preview_text:
+            QMessageBox.warning(self, "Aviso", "No se pudo extraer texto de muestra del archivo seleccionado")
+            return
+
+        # Detect source language
+        source_language = detect_document_language(file_path)
+
+        # gather models from combo (dynamic list)
+        models = [self.model_combo.itemText(i) for i in range(self.model_combo.count())]
+
+        # run translations in a background thread
+        def worker():
+            results = {}
+            for model in models:
+                try:
+                    # translate a single chunk using translate_text_to_spanish
+                    translated = translate_text_to_spanish([preview_text], logger=lambda m: self.signals.log.emit(m, 'black'), model=model, source_language=source_language)
+                    results[model] = translated[0] if translated else ''
+                except Exception as e:
+                    results[model] = f"Error: {e}"
+            payload = {'original': preview_text, 'translations': results, 'file': file_path}
+            self.signals.preview.emit(payload)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def show_preview_dialog(self, payload):
+        # payload: {'original': str, 'translations': {model: text}, 'file': path}
+        from PySide6.QtWidgets import QDialog, QScrollArea
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Previsualización de traducciones")
+        dlg.resize(900, 600)
+        layout = QVBoxLayout(dlg)
+        info = QLabel(f"Archivo: {os.path.basename(payload.get('file',''))}")
+        layout.addWidget(info)
+
+        scroll = QScrollArea()
+        inner = QWidget()
+        h = QHBoxLayout(inner)
+
+        # original column
+        orig_col = QVBoxLayout()
+        orig_col.addWidget(QLabel("Original"))
+        orig_text = QTextEdit()
+        orig_text.setReadOnly(True)
+        orig_text.setPlainText(payload.get('original',''))
+        orig_col.addWidget(orig_text)
+        h.addLayout(orig_col)
+
+        # translations columns
+        for model, text in payload.get('translations', {}).items():
+            col = QVBoxLayout()
+            col.addWidget(QLabel(model))
+            te = QTextEdit()
+            te.setReadOnly(True)
+            te.setPlainText(text)
+            col.addWidget(te)
+            h.addLayout(col)
+
+        inner.setLayout(h)
+        scroll.setWidget(inner)
+        scroll.setWidgetResizable(True)
+        layout.addWidget(scroll)
+
+        btn_close = QPushButton("Cerrar")
+        btn_close.clicked.connect(dlg.accept)
+        layout.addWidget(btn_close)
+
+        dlg.exec()
+
+    def open_epub_viewer(self):
+        """Abre un visor para el contenido del EPUB seleccionado."""
+        sel = self.doc_tree.selectedItems()
+        if not sel:
+            QMessageBox.warning(self, "Aviso", "Por favor selecciona un archivo EPUB")
+            return
+        
+        file_path = sel[0].data(0, Qt.UserRole)
+        
+        # Verificar que sea un EPUB
+        if not file_path.lower().endswith('.epub'):
+            QMessageBox.warning(self, "Error", "Por favor selecciona un archivo EPUB válido.\n(No se puede leer archivos PDF en el visor)")
+            return
+        
+        try:
+            self.signals.log.emit(f"Abriendo visor EPUB: {os.path.basename(file_path)}...", "blue")
+            
+            # Extraer contenido y metadatos en un thread separado para no bloquear UI
+            def load_epub():
+                try:
+                    # Extraer contenido y metadatos
+                    book_title, chapters = extract_epub_content(file_path)
+                    metadata = get_epub_metadata(file_path)
+                    
+                    if not chapters:
+                        self.signals.log.emit(f"⚠️ No se encontraron capítulos en el EPUB", "orange")
+                        return
+                    
+                    # Emitir signal para crear la ventana en el thread principal
+                    self.signals.log.emit(f"✓ EPUB cargado: {len(chapters)} capítulos encontrados", "green")
+                    payload = {
+                        'book_title': book_title,
+                        'chapters': chapters,
+                        'metadata': metadata,
+                        'file_path': file_path
+                    }
+                    self.signals.epub_viewer.emit(payload)
+                    
+                except Exception as inner_e:
+                    error_msg = f"Error procesando EPUB: {str(inner_e)}"
+                    self.signals.log.emit(error_msg, "red")
+                    import traceback
+                    self.signals.log.emit(traceback.format_exc(), "red")
+            
+            # Ejecutar en thread separado
+            threading.Thread(target=load_epub, daemon=True).start()
+            
+        except Exception as e:
+            self.signals.log.emit(f"Error: {str(e)}", "red")
+            QMessageBox.critical(self, "Error", f"No se pudo abrir el EPUB:\n{str(e)}")
+    
+    def show_epub_viewer_window(self, payload):
+        """Crea y muestra la ventana del visor EPUB (llamado desde thread principal via signal)."""
+        try:
+            book_title = payload.get('book_title', 'Unknown')
+            chapters = payload.get('chapters', [])
+            metadata = payload.get('metadata', {})
+            file_path = payload.get('file_path', '')
+            
+            # Crear ventana del visor EN EL THREAD PRINCIPAL (desde la signal)
+            viewer = EPUBViewerWindow(book_title, chapters, metadata, file_path)
+            # Guardar referencia para evitar que Python la recoja por garbage collection
+            # y cierre la ventana inmediatamente.
+            try:
+                self.epub_viewers.append(viewer)
+            except Exception:
+                # Si por algún motivo no existe la lista, crearla y añadir.
+                self.epub_viewers = [viewer]
+            viewer.show()
+            
+        except Exception as e:
+            self.signals.log.emit(f"Error creando ventana del visor: {str(e)}", "red")
+            QMessageBox.critical(self, "Error", f"No se pudo crear la ventana del visor:\n{str(e)}")
+
+    def configure_model(self):
+        """Open a configuration dialog to set per-model credentials/URLs."""
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle('Configurar traductores')
+        dlg.setModal(True)
+        v = QtWidgets.QVBoxLayout(dlg)
+
+        tabs = QtWidgets.QTabWidget()
+
+        # Google (API key optional)
+        google_widget = QtWidgets.QWidget()
+        g_layout = QtWidgets.QFormLayout(google_widget)
+        g_key = QtWidgets.QLineEdit()
+        g_key.setPlaceholderText('API Key (opcional)')
+        g_key.setText(self.model_configs.get('Google', {}).get('api_key', ''))
+        g_layout.addRow('API Key:', g_key)
+        tabs.addTab(google_widget, 'Google')
+
+        # LibreTranslate (URL + optional key)
+        libre_widget = QtWidgets.QWidget()
+        l_layout = QtWidgets.QFormLayout(libre_widget)
+        l_url = QtWidgets.QLineEdit()
+        l_url.setPlaceholderText('URL base (ej. https://libretranslate.com)')
+        l_url.setText(self.model_configs.get('LibreTranslate', {}).get('url', ''))
+        l_key = QtWidgets.QLineEdit()
+        l_key.setPlaceholderText('API Key (opcional)')
+        l_key.setText(self.model_configs.get('LibreTranslate', {}).get('api_key', ''))
+        l_layout.addRow('Base URL:', l_url)
+        l_layout.addRow('API Key:', l_key)
+        tabs.addTab(libre_widget, 'LibreTranslate')
+
+        # Argos (local models info)
+        argos_widget = QtWidgets.QWidget()
+        a_layout = QtWidgets.QVBoxLayout(argos_widget)
+        a_note = QtWidgets.QLabel('Argos usa modelos locales; normalmente no necesita URL.\nPuedes instalar modelos con argostranslate.')
+        a_note.setWordWrap(True)
+        a_layout.addWidget(a_note)
+        tabs.addTab(argos_widget, 'Argos')
+
+        v.addWidget(tabs)
+
+        btns = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel)
+        v.addWidget(btns)
+
+        def on_save():
+            cfg = getattr(self, 'model_configs', {})
+            cfg['Google'] = {'api_key': g_key.text().strip()}
+            cfg['LibreTranslate'] = {'url': l_url.text().strip(), 'api_key': l_key.text().strip()}
+            cfg['Argos'] = cfg.get('Argos', {})
+            self.model_configs = cfg
+            self.save_preferences()
+            dlg.accept()
+
+        btns.accepted.connect(on_save)
+        btns.rejected.connect(dlg.reject)
+
+        dlg.exec_()
+    # preferences persistence
+    def load_preferences(self):
+        try:
+            import json
+            if self.config_path.exists():
+                data = json.loads(self.config_path.read_text(encoding='utf-8'))
+                self.chk_remove_blank.setChecked(data.get('remove_blank', False))
+                # restore model selection if present
+                model = data.get('model', None)
+                if model and hasattr(self, 'model_combo'):
+                    idx = self.model_combo.findText(model)
+                    if idx >= 0:
+                        self.model_combo.setCurrentIndex(idx)
+                # load per-model configuration
+                self.model_configs = data.get('model_configs', {})
+                # load output preferences
+                self.out_same_chk.setChecked(data.get('output_same', True))
+                self.threads_spin.setValue(data.get('max_workers', 2))
+                # Cargar rate delay de Google
+                rate_delay = data.get('google_rate_delay', GOOGLE_RATE_LIMIT_DELAY)
+                if hasattr(self, 'rate_delay_spin'):
+                    self.rate_delay_spin.setValue(int(rate_delay * 10))
+                    set_google_rate_delay(rate_delay)
+                custom_dirs = data.get('output_custom_dirs', [])
+                custom_enabled = data.get('output_custom_enabled', [])
+                # normalize to length 3
+                while len(custom_dirs) < 3:
+                    custom_dirs.append('')
+                while len(custom_enabled) < 3:
+                    custom_enabled.append(False)
+                for (chk, edit, _), d, en in zip(self.custom_dirs_widgets, custom_dirs, custom_enabled):
+                    try:
+                        chk.setChecked(bool(en))
+                        edit.setText(d or '')
+                    except Exception:
+                        pass
+            else:
+                self.model_configs = {}
+        except Exception:
+            pass
+
+    def save_preferences(self):
+        try:
+            import json
+            # Load existing config if present so we can remove obsolete keys
+            existing = {}
+            if self.config_path.exists():
+                try:
+                    existing = json.loads(self.config_path.read_text(encoding='utf-8'))
+                except Exception:
+                    existing = {}
+
+            # remove old/obsolete keys to clean the config file
+            for obsolete in ('remove_dup', 'global_dedupe'):
+                if obsolete in existing:
+                    try:
+                        existing.pop(obsolete, None)
+                    except Exception:
+                        pass
+
+            # Build current preferences and merge into existing
+            data = {
+                'remove_blank': self.chk_remove_blank.isChecked()
+            }
+            # include model selection if available
+            if hasattr(self, 'model_combo'):
+                data['model'] = self.model_combo.currentText()
+            # include per-model configs
+            data['model_configs'] = getattr(self, 'model_configs', {})
+            # persist output preferences
+            data['output_same'] = bool(getattr(self, 'out_same_chk', QCheckBox()).isChecked())
+            data['max_workers'] = self.threads_spin.value()
+            if hasattr(self, 'rate_delay_spin'):
+                data['google_rate_delay'] = self.rate_delay_spin.value() / 10.0
+            data['output_custom_dirs'] = [w[1].text().strip() for w in getattr(self, 'custom_dirs_widgets', [])]
+            data['output_custom_enabled'] = [bool(w[0].isChecked()) for w in getattr(self, 'custom_dirs_widgets', [])]
+
+            # merge and write back (this removes obsolete keys)
+            existing.update(data)
+            self.config_path.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding='utf-8')
+        except Exception:
+            pass
+
+
+def main():
+    app = QApplication(sys.argv)
+    window = App()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == '__main__':
+    main()

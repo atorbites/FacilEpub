@@ -1,0 +1,38 @@
+# --- Entorno y artefactos de Python ---
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Libros de muestra y salidas generadas ---
+# Incluye los EPUB de ejemplo y los *_es.epub traducidos.
+*.epub
+
+# --- Configuración local y herramientas ---
+.vscode/
+.idea/
+.agent-teams/
+SUBIR_A_GITHUB.bat
+subir_a_github.bat
+
+# --- Auditorías internas (se pueden publicar más adelante) ---
+auditoria/
+INFORME_FACILEPUB.md
+
+# --- Secretos ---
+.env
+.env.*
+*.pem
+*.key
+
+# --- Logs y temporales ---
+*.log
+*.tmp
+*.bak
+*.swp
+.DS_Store
+Thumbs.db
