@@ -154,8 +154,8 @@ class WorkerLightNovelTests(unittest.TestCase):
             worker.run()
         batch = received[0]
         result = batch.files[0]
-        output = fallback / "novela_es.epub"
-        self.assertEqual(result.output_path, str(output))
+        output = (fallback / "novela_es.epub").resolve()
+        self.assertEqual(Path(result.output_path), output)
         self.assertTrue(output.is_file())
         self.assertEqual(result.status, STATUS_PARTIAL)
         self.assertEqual(batch.status, STATUS_PARTIAL)
