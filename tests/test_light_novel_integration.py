@@ -121,6 +121,107 @@ class WorkerLightNovelTests(unittest.TestCase):
         self.assertEqual(extract_light_novel(str(output)).title, "Traducción 1")
 
 
+    def test_worker_falls_back_to_writable_output_dir(self):
+        bad_dir = self.tmp / "salida_no_utilizable"
+        bad_dir.write_text("x", encoding="utf-8")
+        fallback = self.tmp / "salida_respaldo"
+        config = resolve_preset("google_100", [])
+        options = {
+            "model": "Novela ligera",
+            "output_same": False,
+            "output_custom_dirs": [str(bad_dir)],
+            "output_custom_enabled": [True],
+            "fallback_output_dirs": [str(fallback)],
+            "source_languages": {str(self.source): "Japanese"},
+            "max_workers": 1,
+            "light_novel": {
+                "config": config,
+                "provider_credentials": {},
+                "provider_base_urls": {},
+                "max_budget_usd": 1.0,
+            },
+        }
+        signals = WorkerSignals()
+        received = []
+        logs = []
+        signals.finished.connect(received.append)
+        signals.log.connect(lambda message, color: logs.append(message))
+        worker = TranslatorWorker([str(self.source)], options, signals)
+        with mock.patch(
+            "src.light_novel_pipeline.translate_text_to_spanish",
+            side_effect=fake_google,
+        ):
+            worker.run()
+        batch = received[0]
+        result = batch.files[0]
+        output = fallback / "novela_es.epub"
+        self.assertEqual(result.output_path, str(output))
+        self.assertTrue(output.is_file())
+        self.assertEqual(result.status, STATUS_PARTIAL)
+        self.assertEqual(batch.status, STATUS_PARTIAL)
+        self.assertTrue(any("carpeta alternativa" in line for line in logs))
+        self.assertTrue(any("No se puede usar la carpeta de salida" in line for line in logs))
+        self.assertIn("No se pudo escribir en", result.error or "")
+
+    def test_worker_does_not_start_pipeline_without_writable_output(self):
+        bad_dir = self.tmp / "salida_no_utilizable"
+        bad_dir.write_text("x", encoding="utf-8")
+        config = resolve_preset("google_100", [])
+        options = {
+            "model": "Novela ligera",
+            "output_same": False,
+            "output_custom_dirs": [str(bad_dir)],
+            "output_custom_enabled": [True],
+            "fallback_output_dirs": [],
+            "source_languages": {str(self.source): "Japanese"},
+            "max_workers": 1,
+            "light_novel": {
+                "config": config,
+                "provider_credentials": {},
+                "provider_base_urls": {},
+                "max_budget_usd": 1.0,
+            },
+        }
+        signals = WorkerSignals()
+        received = []
+        signals.finished.connect(received.append)
+        worker = TranslatorWorker([str(self.source)], options, signals)
+        with mock.patch(
+            "src.light_novel_pipeline.run_light_novel_translation"
+        ) as run_pipeline:
+            worker.run()
+        run_pipeline.assert_not_called()
+        result = received[0].files[0]
+        self.assertEqual(result.status, STATUS_FAILED)
+        self.assertIn("No hay una carpeta de salida válida", result.error or "")
+
+    def test_worker_rejects_output_path_too_long(self):
+        fallback = self.tmp / "corta"
+        config = resolve_preset("google_100", [])
+        options = {
+            "model": "Novela ligera",
+            "output_same": False,
+            "output_custom_dirs": [],
+            "output_custom_enabled": [],
+            "fallback_output_dirs": [],
+            "source_languages": {str(self.source): "Japanese"},
+            "max_workers": 1,
+            "light_novel": {
+                "config": config,
+                "provider_credentials": {},
+                "provider_base_urls": {},
+                "max_budget_usd": 1.0,
+            },
+        }
+        worker = TranslatorWorker(
+            [str(self.source)], options, WorkerSignals()
+        )
+        ok, reason = worker._validate_output_dir(
+            fallback, "N" * 250 + ".epub"
+        )
+        self.assertFalse(ok)
+        self.assertIn("límite de Windows", reason)
+
     def test_worker_shares_budget_across_files(self):
         from types import SimpleNamespace
 
@@ -527,6 +628,11 @@ class AppLightNovelIntegrationTests(unittest.TestCase):
             light_options["checkpoint_dir"],
             str(app.data_dir / "checkpoints"),
         )
+        self.assertEqual(
+            worker.options["fallback_output_dirs"][0],
+            str(Path(gui_pyside.__file__).resolve().parents[1]),
+        )
+        self.assertIn(str(app.data_dir), worker.options["fallback_output_dirs"])
         self.assertEqual(app.light_novel_budget_usd, float("inf"))
 
         config_path = self.tmp / ".facilepub_config.json"

@@ -36,6 +36,7 @@ from .app_data import (
     CONFIG_FILENAME,
     PROVIDER_LOG_FILENAME,
     SECRETS_FILENAME,
+    is_writable_directory,
     resolve_app_data_dir,
 )
 from .ai_providers_dialog import AIProvidersDialog
@@ -502,6 +503,64 @@ class TranslatorWorker(threading.Thread):
                 uniq.append(p)
         return uniq
 
+    def _fallback_output_dirs(self):
+        """Carpetas de respaldo cuando ninguna de las elegidas es utilizable."""
+        candidates = []
+        raw_dirs = self.options.get("fallback_output_dirs") if isinstance(self.options, dict) else None
+        if raw_dirs is not None:
+            for raw in raw_dirs or []:
+                if not raw:
+                    continue
+                try:
+                    candidate = Path(raw).expanduser().resolve()
+                except Exception:
+                    continue
+                if candidate not in candidates:
+                    candidates.append(candidate)
+        else:
+            root = Path(__file__).resolve().parents[1]
+            candidates.append(root)
+        return candidates
+
+    def _validate_output_dir(self, directory: Path, output_filename: str):
+        """Comprueba escritura y longitudes antes de gastar tokens de IA."""
+        target = directory / output_filename
+        if os.name == "nt":
+            if len(str(target)) >= 260:
+                return False, "la ruta final supera el límite de Windows (260)"
+            temp_name = f".facilepub-{os.getpid()}-{'0' * 8}.tmp.epub"
+            if len(str(directory)) + 1 + len(temp_name) >= 260:
+                return False, "la ruta de la carpeta no deja espacio para el temporal"
+        try:
+            if not is_writable_directory(directory):
+                return False, "sin permisos de escritura"
+        except Exception as exc:
+            return False, f"no se pudo comprobar la escritura ({type(exc).__name__})"
+        return True, ""
+
+    def _select_output_dirs(self, input_path: Path, output_filename: str):
+        """Devuelve (carpetas válidas, carpetas descartadas, usó_respaldo)."""
+        requested = self._output_dirs(input_path)
+        valid = []
+        skipped = []
+        for directory in requested:
+            ok, reason = self._validate_output_dir(directory, output_filename)
+            if ok:
+                valid.append(directory)
+            else:
+                skipped.append((directory, reason))
+        used_fallback = False
+        if requested and not valid:
+            for directory in self._fallback_output_dirs():
+                if directory in requested:
+                    continue
+                ok, _reason = self._validate_output_dir(directory, output_filename)
+                if ok:
+                    valid = [directory]
+                    used_fallback = True
+                    break
+        return valid, skipped, used_fallback
+
     def _process_one(self, idx: int, file: str) -> FileResult:
         """Procesa un archivo aislado: un fallo no aborta el resto del lote."""
         input_path = Path(file)
@@ -515,7 +574,9 @@ class TranslatorWorker(threading.Thread):
             self.signals.thread_status.emit(data)
 
         try:
-            uniq_out_paths = self._output_dirs(input_path)
+            uniq_out_paths, skipped_dirs, used_fallback = self._select_output_dirs(
+                input_path, output_filename
+            )
             self.signals.thread_status.emit({'status': 'clear'})
             self.signals.progress.emit(0)
             self.signals.log.emit(
@@ -532,12 +593,26 @@ class TranslatorWorker(threading.Thread):
                 f"Starting translation for {input_path.name}...", "blue"
             )
 
+            for directory, reason in skipped_dirs:
+                self.signals.log.emit(
+                    f"No se puede usar la carpeta de salida {directory}: {reason}.",
+                    "red",
+                )
+            if used_fallback and uniq_out_paths:
+                self.signals.log.emit(
+                    "No se pudo escribir en las carpetas de salida elegidas; "
+                    f"se guardará la salida en la carpeta alternativa: {uniq_out_paths[0]}",
+                    "blue",
+                )
             if not uniq_out_paths:
                 logger("No valid output directory specified.")
                 return FileResult(
                     input_path=file,
                     status=STATUS_FAILED,
-                    error="No se especificó una carpeta de salida válida.",
+                    error=(
+                        "No hay una carpeta de salida válida y escribible; "
+                        "no se inició la traducción."
+                    ),
                 )
             if ext not in ('.epub', '.pdf'):
                 logger("Unsupported file type")
@@ -743,7 +818,9 @@ class TranslatorWorker(threading.Thread):
 
             self.signals.log.emit(f"Saved: {first_out_path}", "green")
             copies = []
-            copy_errors = []
+            copy_errors = [
+                f"{directory}: {reason}" for directory, reason in skipped_dirs
+            ]
             for other_dir in uniq_out_paths[1:]:
                 try:
                     other_dir.mkdir(parents=True, exist_ok=True)
@@ -759,7 +836,7 @@ class TranslatorWorker(threading.Thread):
             if copy_errors:
                 if status == STATUS_DONE:
                     status = STATUS_PARTIAL
-                copy_msg = "No se pudo copiar a: " + "; ".join(copy_errors)
+                copy_msg = "No se pudo escribir en: " + "; ".join(copy_errors)
                 error = f"{error}; {copy_msg}" if error else copy_msg
 
             if status == STATUS_PARTIAL:
@@ -1633,7 +1710,11 @@ class App(QMainWindow):
             'source_languages': source_langs,
             'ollama_model': self.ollama_qwen_model_combo.currentText() if model == "Ollama" else None,
             'max_workers': self.threads_spin.value(),
-            'google_rate_delay': self.rate_delay_spin.value() / 1000.0 if hasattr(self, 'rate_delay_spin') else get_google_rate_delay()
+            'google_rate_delay': self.rate_delay_spin.value() / 1000.0 if hasattr(self, 'rate_delay_spin') else get_google_rate_delay(),
+            'fallback_output_dirs': [
+                str(Path(__file__).resolve().parents[1]),
+                str(self.data_dir),
+            ],
         }
 
         if model == "Ollama":
@@ -2799,6 +2880,10 @@ class App(QMainWindow):
                 if hasattr(self, 'rate_delay_spin')
                 else get_google_rate_delay()
             ),
+            'fallback_output_dirs': [
+                str(Path(__file__).resolve().parents[1]),
+                str(self.data_dir),
+            ],
             'light_novel': {
                 'config': selection.config,
                 'provider_credentials': credentials,
