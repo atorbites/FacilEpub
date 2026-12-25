@@ -196,6 +196,8 @@ class WorkerLightNovelTests(unittest.TestCase):
         self.assertIn("No hay una carpeta de salida válida", result.error or "")
 
     def test_worker_rejects_output_path_too_long(self):
+        if os.name != "nt":
+            self.skipTest("El límite de ruta de 260 caracteres es específico de Windows")
         fallback = self.tmp / "corta"
         config = resolve_preset("google_100", [])
         options = {
