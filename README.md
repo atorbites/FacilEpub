@@ -55,7 +55,7 @@ pip install -r requirements.txt
 - ✅ Traductor EPUB/PDF a Español
 - ✅ Interfaz gráfica moderna (PySide6)
 - ✅ Soporte **Ollama** (traducción local sin internet)
-- ✅ Google Translate como fallback
+- ✅ Google Translate como alternativa en la nube
 - ✅ Detección automática de idioma
 - ✅ Contador de caracteres
 - ✅ CLI opcional para scripting
@@ -84,10 +84,10 @@ pip install -r requirements.txt
 
 ### Ollama (Local - Recomendado para mejor calidad)
 
-1. Descarga: https://ollama.ai
+1. Descarga: https://ollama.com/download
 2. Ejecuta: `ollama serve`
-3. Descarga modelo: `ollama pull neural-chat`
-4. En FacilEpub: Selecciona "Ollama"
+3. Descarga modelo: `ollama pull qwen2.5:7b` (opcionalmente `qwen2.5:14b`)
+4. En FacilEpub: Selecciona "Ollama" (se comprueba su estado al seleccionarlo; ya no bloquea el arranque)
 
 👉 **Ver guía completa:** `OLLAMA_GUIDE.md`
 
@@ -184,9 +184,10 @@ pip install -r requirements.txt
 No uses `pip install PySide6 --upgrade`: versiones más nuevas pueden reintroducir
 el fallo del diálogo nativo descrito más abajo.
 
-### Ollama no aparece en opciones
+### Ollama aparece como "No conectado" / falta el modelo
 - Asegúrate de ejecutar `ollama serve` en otra terminal
-- Google Translate se usa automáticamente como fallback
+- Descarga el modelo con `ollama pull qwen2.5:7b` (o desde el panel de Ollama)
+- La interfaz no inicia la traducción con Ollama si el servidor o el modelo faltan; si no tienes Ollama, elige Google Translate en el desplegable
 
 ### Google: "You made too many requests" / 429 / captcha
 Ese mensaje lo devuelve Google **por IP**, aunque no hayas usado el traductor.

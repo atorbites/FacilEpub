@@ -1,123 +1,82 @@
 # Usando Ollama con FacilEpub
 
-Ollama permite traducir documentos sin conectarte a Internet y **completamente gratis, en tu computadora local**.
+Ollama permite traducir libros en tu propia computadora, sin enviar el texto a Internet y sin pagar API. FacilEpub lo usa con los modelos **Qwen 2.5** (7b o 14b).
 
-## ¿Qué es Ollama?
+## Requisitos
 
-Ollama es un programa que ejecuta modelos de lenguaje grandes (LLMs) en tu computadora. Es ideal para:
-- ✅ Traducción de alta calidad (mejor que Google Translate para textos largos)
-- ✅ Privado (nada vai a internet)
-- ✅ Gratis (sin APIs caras)
-- ✅ Local (funciona offline)
+- Ollama instalado (Windows, macOS o Linux).
+- Un modelo Qwen 2.5 descargado.
+- RAM/VRAM suficiente: `qwen2.5:7b` suele necesitar ~8–10 GB de VRAM (o RAM si se ejecuta en CPU); `qwen2.5:14b`, ~16–20 GB.
 
-## Instalación de Ollama
+## Instalación
 
-### Windows / Mac / Linux
-
-1. Descarga Ollama desde: https://ollama.ai
-2. Instálalo normalmente
-3. Abre una terminal/consola y ejecuta:
+1. Descarga Ollama desde https://ollama.com/download e instálalo.
+2. Abre una terminal y ejecuta:
 
 ```bash
 ollama serve
 ```
 
-¡Listo! Ollama estará ejecutándose en `http://localhost:11434`
+Esto deja Ollama escuchando en `http://localhost:11434`.
 
-## Descargar un modelo
-
-En otra terminal (mientras Ollama serve está ejecutándose):
+3. En otra terminal, descarga el modelo recomendado:
 
 ```bash
-# Para inglés/español (recomendado: neural-chat, mistral, llama2)
-ollama pull neural-chat
+ollama pull qwen2.5:7b
+```
 
-# O para mejor calidad (más lento pero mejor):
-ollama pull mistral
+Opcionalmente, para más calidad (si tu equipo lo aguanta):
 
-# O experimenta con:
-ollama pull llama2
-ollama pull orca-mini  # Más rápido, menos recursos
+```bash
+ollama pull qwen2.5:14b
 ```
 
 ## Usar Ollama en FacilEpub
 
-Una vez que Ollama está ejecutándose:
+1. Abre FacilEpub.
+2. En **Modelo**, selecciona **Ollama**. Está siempre en la lista; al seleccionarlo la aplicación comprueba en segundo plano si Ollama está conectado.
+3. Aparecerá el panel de Ollama con el estado de `qwen2.5:7b` y `qwen2.5:14b` y botones para descargarlos si faltan.
+4. Añade tu libro, elige el idioma de origen (se detecta automáticamente) y pulsa **Traducir**.
 
-1. Abre FacilEpub
-2. En el selector de modelos, verás **"Ollama"** como opción
-3. Selecciona "Ollama"
-4. ¡Empieza a traducir!
+## Modelos disponibles en la interfaz
 
-### Ejemplo de uso
+| Modelo | Tamaño aproximado | Recomendación |
+|--------|-------------------|---------------|
+| qwen2.5:7b | ~4,7 GB | Opción equilibrada; empieza por esta |
+| qwen2.5:14b | ~9 GB | Más calidad, requiere más VRAM y es más lento |
 
-```bash
-# Si usas inglés → español:
-# 1. Carga un libro en inglés
-# 2. Selecciona "Ollama" como modelo
-# 3. Presiona "Traducir"
-# 4. Obtiene traducción con Ollama ✨
+## Comportamiento y limitaciones actuales
 
-# Si usas japonés → español:
-# 1. Carga un libro en japonés
-# 2. Selecciona "Ollama" como modelo
-# 3. Presiona "Traducir"
-# 4. Ollama detectará automáticamente el idioma
-```
-
-## Configuración avanzada
-
-Si Ollama está en una URL diferente (ej: otra máquina en la red):
-
-En el futuro, podrás pasar la URL con `--ollama-url`:
-
-```bash
-python -m src.main "archivo.epub" --ollama-url "http://otra-maquina:11434/api/generate"
-```
-
-## Modelos recomendados
-
-| Modelo | Velocidad | Calidad | Tamaño | Recomendado para |
-|--------|-----------|---------|--------|-----------------|
-| orca-mini | ⚡⚡⚡ | ⭐⭐ | 1.7GB | Pruebas rápidas |
-| neural-chat | ⚡⚡ | ⭐⭐⭐  | 4.1GB | Inglés/Español |
-| mistral | ⚡ | ⭐⭐⭐⭐ | 4.1GB | Calidad premium |
-| llama2 | ⚡ | ⭐⭐⭐⭐ | 3.8GB | Multiidioma |
+- La URL de Ollama es fija: `http://localhost:11434`. La ventana **Configurar traductores (⚙)** permite configurar Google y LibreTranslate, pero no cambiar la URL de Ollama.
+- El CLI (`python -m src.main "libro.epub"`) usa Google por defecto; no tiene opciones `--model` ni `--ollama-url`.
+- Si Ollama no está corriendo o el modelo no está descargado, la interfaz no inicia la traducción y muestra un aviso.
+- La traducción con Ollama se envía por bloques de varios párrafos para dar contexto al modelo; no usa la caché de Google (esa caché es exclusiva del motor Google).
+- La primera petición a un modelo puede tardar más mientras Ollama lo carga en memoria.
 
 ## Solución de problemas
 
-### "Ollama no encontrado"
-- Asegúrate de ejecutar `ollama serve` en otra terminal
-- Verifica que Ollama esté en `http://localhost:11434`
+### "Ollama no encontrado" / "No conectado"
+- Comprueba que `ollama serve` sigue ejecutándose.
+- Verifica que responde en `http://localhost:11434`.
+- Vuelve a seleccionar **Ollama** en el desplegable para relanzar la comprobación.
+
+### "No hay modelo instalado" / el botón de traducir avisa de que falta el modelo
+- Descarga el modelo desde el panel de Ollama o con `ollama pull qwen2.5:7b`.
+- Reinicia `ollama serve` si acabas de instalarlo.
 
 ### Traducción muy lenta
-- Usa un modelo más pequeño como `orca-mini`
-- Cierra otros programas
-- Aumenta memoria RAM disponible
+- Usa `qwen2.5:7b` en lugar de `qwen2.5:14b`.
+- Cierra otros programas que consuman GPU/RAM.
+- Los textos muy largos se dividen en bloques; es normal que un libro completo tarde bastante más que con Google.
 
-### "Got no assistant response"
-- Descarga el modelo: `ollama pull neural-chat`
-- Reinicia `ollama serve`
+### "Got no assistant response" o respuestas vacías
+- Comprueba que el modelo elegido está descargado (`ollama list`).
+- Reinicia `ollama serve` y vuelve a intentarlo.
 
-## Traducción con contexto
+## Respaldo interno
 
-Ollama trabaja mejor cuando le proporcionas suficiente contexto. FacilEpub ahora
-agrupa automáticamente varios fragmentos de texto antes de enviarlos a Ollama, de
-modo que el modelo pueda entender el tema general del libro y producir una
-traducción más fluida. Si aun así notas frases cortadas, intenta usar menos
-divisiones en el contenido o prueba otro modelo (por ejemplo "mistral").
-
-Puedes también forzar una traducción completa de todo el documento en un solo
-bloque estableciendo `model` a `Ollama` y usando la opción de línea de comandos:
-
-```bash
-python -m src.main "archivo.epub" --model Ollama
-```
-
-## Fallback automático
-
-Si Ollama no está disponible, FacilEpub **automáticamente** caerá a Google Translate como opción de respaldo. Así que siempre podrás traducir.
+El motor de traducción tiene un respaldo a Google si detecta que Ollama no responde al iniciar una traducción. Antes de empezar, la interfaz exige que Ollama y el modelo elegido estén disponibles; si no los tienes, selecciona **Google** en el desplegable.
 
 ---
 
-**¡Disfruta traduciendo sin límites con Ollama!** 🚀
+**Consejo:** si buscas velocidad y no tienes una GPU capaz, Google Translate suele ser la opción práctica; Ollama es mejor cuando priorizas privacidad o calidad y puedes esperar.
