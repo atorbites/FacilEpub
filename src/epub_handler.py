@@ -122,18 +122,20 @@ def validate_epub_file(path) -> None:
         raise ValueError(f"El EPUB generado no se puede releer con ebooklib: {exc}") from exc
 
 
+def _is_ncx_item(item) -> bool:
+    """Indica si un ítem del libro es un NCX (EpubNcx o leído como EpubItem)."""
+    file_name = (getattr(item, 'file_name', '') or '').lower()
+    media_type = (getattr(item, 'media_type', '') or '').lower()
+    return (
+        isinstance(item, epub.EpubNcx)
+        or file_name.endswith('.ncx')
+        or media_type == 'application/x-dtbncx+xml'
+    )
+
+
 def _has_ncx_item(book) -> bool:
     """Indica si el libro ya tiene un NCX (aunque ebooklib lo lea como EpubItem)."""
-    for item in book.get_items():
-        file_name = (getattr(item, 'file_name', '') or '').lower()
-        media_type = (getattr(item, 'media_type', '') or '').lower()
-        if (
-            isinstance(item, epub.EpubNcx)
-            or file_name.endswith('.ncx')
-            or media_type == 'application/x-dtbncx+xml'
-        ):
-            return True
-    return False
+    return any(_is_ncx_item(item) for item in book.get_items())
 
 
 def _ensure_toc_uids(entries) -> None:
@@ -180,16 +182,33 @@ def _ensure_toc_uids(entries) -> None:
 
 
 def _ensure_ncx(book) -> bool:
-    """Añade un NCX si el libro no tiene ninguno (evita el spine@toc colgante).
+    """Garantiza que el libro tenga un NCX que ebooklib sepa enlazar.
 
-    ebooklib 0.17.1 escribe siempre ``spine toc="ncx"``; si el EPUB de entrada
-    es EPUB3 sin NCX, la salida queda con una referencia rota. Devuelve True si
-    se añadió un NCX.
+    ebooklib 0.17.1 escribe siempre ``spine toc="ncx"`` y solo reconoce como
+    NCX las instancias de ``EpubNcx``. Al leer un EPUB, su reader convierte el
+    NCX en un ``EpubItem`` genérico (aunque conserve el media type), por lo que
+    el writer escribe ``toc="ncx"`` aunque el manifiesto tenga otro id (p. ej.
+    ``toc.ncx``). En ese caso se reemplaza por un ``EpubNcx`` real conservando
+    id y nombre de archivo. Si el libro no tiene NCX, se añade uno.
+
+    Devuelve True si se añadió o normalizó un NCX.
     """
     toc = getattr(book, 'toc', None) or []
     _ensure_toc_uids(toc)
-    if _has_ncx_item(book):
+    ncx_items = [item for item in book.get_items() if _is_ncx_item(item)]
+    if any(isinstance(item, epub.EpubNcx) for item in ncx_items):
         return False
+    if ncx_items:
+        old = ncx_items[0]
+        old_id = getattr(old, 'id', None) or 'ncx'
+        old_file = getattr(old, 'file_name', None) or 'toc.ncx'
+        for item in ncx_items:
+            try:
+                book.items.remove(item)
+            except ValueError:
+                pass
+        book.add_item(epub.EpubNcx(uid=old_id, file_name=old_file))
+        return True
     book.add_item(epub.EpubNcx())
     return True
 
@@ -502,7 +521,7 @@ def translate_epub(
             )
 
         if _ensure_ncx(book):
-            logger("Info: el EPUB de entrada no tenía NCX; se añadió uno para que la salida sea válida.")
+            logger("Info: se añadió o normalizó el NCX para que la salida sea válida.")
 
         logger(f"Saving translated EPUB to {output_path}...")
         _write_epub_atomically(output_path, book)

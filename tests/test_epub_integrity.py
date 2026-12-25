@@ -37,7 +37,7 @@ def _fake_translate(texts, stats=None, **kwargs):
     return [f"TRADUCIDO {t}" for t in texts]
 
 
-def _make_epub_with_ncx(path: Path) -> None:
+def _make_epub_with_ncx(path: Path, ncx_uid: str = "ncx") -> None:
     book = epub.EpubBook()
     book.set_identifier("facilepub-ola1")
     book.set_title("Libro de prueba")
@@ -51,7 +51,7 @@ def _make_epub_with_ncx(path: Path) -> None:
     )
     book.add_item(chapter)
     book.toc = (epub.Link("chap_01.xhtml", "Capitulo 1", "chap1"),)
-    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNcx(uid=ncx_uid))
     book.add_item(epub.EpubNav())
     book.spine = ["nav", chapter]
     epub.write_epub(str(path), book, {"version": "3.0"})
@@ -151,6 +151,27 @@ class EpubIntegrityTests(unittest.TestCase):
             ncx_names = [n for n in zf.namelist() if n.lower().endswith(".ncx")]
         self.assertEqual(len(ncx_names), 1, ncx_names)
         validate_epub_file(out)
+
+    def test_ncx_with_nonstandard_id_is_normalized(self):
+        src = self.tmp / "entrada.epub"
+        out = self.tmp / "salida.epub"
+        _make_epub_with_ncx(src, ncx_uid="toc.ncx")
+
+        with mock.patch.object(
+            epub_handler, "translate_text_to_spanish", side_effect=_fake_translate
+        ):
+            outcome = translate_epub(str(src), str(out), logger=lambda m: None)
+
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
+        validate_epub_file(out)
+        with zipfile.ZipFile(out) as zf:
+            names = zf.namelist()
+            self.assertEqual(
+                len([n for n in names if n.lower().endswith(".ncx")]), 1, names
+            )
+            opf_name = [n for n in names if n.endswith(".opf")][0]
+            opf = zf.read(opf_name).decode("utf-8")
+            self.assertIn('toc="toc.ncx"', opf)
 
     def test_atomic_write_failure_preserves_previous_output(self):
         src = self.tmp / "entrada.epub"
