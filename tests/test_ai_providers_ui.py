@@ -5,6 +5,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import shutil
 import tempfile
+import threading
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -63,15 +65,29 @@ class ProviderDialogTests(unittest.TestCase):
     def setUpClass(cls):
         cls.qapp = QApplication.instance() or QApplication([])
 
-    def make_dialog(self, store=None, settings=None, callback=None):
+    def make_dialog(self, store=None, settings=None, callback=None, log_path=None):
         store = store or FakeSecretStore()
         dlg = AIProvidersDialog(
             secret_store=store,
             provider_settings=settings or {},
             settings_changed_callback=callback,
+            diagnostic_log_path=log_path,
         )
         self.addCleanup(dlg.deleteLater)
         return dlg, store
+
+    def wait_idle(self, dlg, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while (
+            dlg._pending_saves or dlg._pending_imports
+        ) and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.005)
+        QApplication.processEvents()
+        self.assertFalse(
+            dlg._pending_saves or dlg._pending_imports,
+            "La operación asíncrona de proveedor no terminó a tiempo.",
+        )
 
     def test_three_providers_and_password_fields(self):
         dlg, _ = self.make_dialog()
@@ -89,6 +105,7 @@ class ProviderDialogTests(unittest.TestCase):
         card = dlg.cards["deepseek"]
         card.key_edit.setText(secret)
         dlg._save_provider("deepseek")
+        self.wait_idle(dlg)
         self.assertEqual(store.get("deepseek"), secret)
         self.assertEqual(card.key_edit.text(), "")
         self.assertEqual(card.test_status.text(), "Clave guardada. Puedes probar la conexión.")
@@ -108,6 +125,7 @@ class ProviderDialogTests(unittest.TestCase):
         card.key_edit.setText(secret)
         card.base_url_edit.setText("https://ws.ejemplo.maas.aliyuncs.com/compatible-mode/v1")
         dlg._save_provider("alibaba")
+        self.wait_idle(dlg)
         self.assertEqual(store.get("alibaba"), secret)
         self.assertEqual(len(saved), 1)
         self.assertEqual(
@@ -117,6 +135,103 @@ class ProviderDialogTests(unittest.TestCase):
         self.assertNotIn(secret, json.dumps(saved[0]))
         self.assertNotIn(secret, card.key_status.text())
         self.assertEqual(card.key_edit.text(), "")
+
+    def test_save_is_async_and_close_waits_for_save(self):
+        class SlowStore(FakeSecretStore):
+            def __init__(self):
+                super().__init__()
+                self.started = threading.Event()
+                self.release = threading.Event()
+
+            def set(self, provider, value):
+                self.started.set()
+                self.release.wait(3.0)
+                super().set(provider, value)
+
+        store = SlowStore()
+        self.addCleanup(store.release.set)
+        secret = "sk-lenta-1234567890"
+        dlg, _ = self.make_dialog(store=store)
+        card = dlg.cards["deepseek"]
+        card.key_edit.setText(secret)
+        started = time.monotonic()
+        dlg._save_provider("deepseek")
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 0.5)
+        self.assertTrue(store.started.wait(1.0))
+        self.assertIn("Guardando", card.test_status.text())
+        self.assertFalse(card.save_btn.isEnabled())
+        self.assertFalse(card.key_edit.isEnabled())
+        self.assertIn("deepseek", dlg._pending_saves)
+        # No se puede cerrar mientras el guardado está pendiente.
+        dlg.accept()
+        dlg.reject()
+        self.assertIn("deepseek", dlg._pending_saves)
+        store.release.set()
+        self.wait_idle(dlg)
+        self.assertEqual(store.get("deepseek"), secret)
+        self.assertEqual(card.key_edit.text(), "")
+        self.assertIn("Clave guardada", card.test_status.text())
+        self.assertTrue(card.save_btn.isEnabled())
+        self.assertNotIn("deepseek", dlg._pending_saves)
+
+    def test_import_reads_file_in_background(self):
+        tmp = Path(tempfile.gettempdir()) / f"facilepub-import-{uuid.uuid4().hex}"
+        tmp.mkdir()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        key_file = tmp / "key.txt"
+        secret = "sk-importada-1234567890"
+        key_file.write_text(secret + "\n", encoding="utf-8")
+        dlg, _ = self.make_dialog()
+        card = dlg.cards["deepseek"]
+        with mock.patch.object(
+            QFileDialog, "getOpenFileName", return_value=(str(key_file), "")
+        ):
+            dlg._import_provider("deepseek")
+        self.assertIn("deepseek", dlg._pending_imports)
+        self.wait_idle(dlg)
+        self.assertEqual(card.key_edit.text(), secret)
+        self.assertIn("Clave cargada", card.test_status.text())
+        self.assertTrue(card.save_btn.isEnabled())
+
+    def test_import_alibaba_csv_in_background(self):
+        tmp = Path(tempfile.gettempdir()) / f"facilepub-import-{uuid.uuid4().hex}"
+        tmp.mkdir()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        csv_file = tmp / "api.csv"
+        csv_file.write_text(
+            "apiKey,sk-alibaba-importada-1234\n"
+            "openAiCompatible,https://ws.ejemplo/compatible-mode/v1\n",
+            encoding="utf-8",
+        )
+        dlg, _ = self.make_dialog()
+        card = dlg.cards["alibaba"]
+        with mock.patch.object(
+            QFileDialog, "getOpenFileName", return_value=(str(csv_file), "")
+        ):
+            dlg._import_provider("alibaba")
+        self.wait_idle(dlg)
+        self.assertEqual(card.key_edit.text(), "sk-alibaba-importada-1234")
+        self.assertEqual(
+            card.base_url_edit.text(), "https://ws.ejemplo/compatible-mode/v1"
+        )
+        self.assertIn("CSV cargados", card.test_status.text())
+
+    def test_provider_log_records_steps_without_key(self):
+        tmp = Path(tempfile.gettempdir()) / f"facilepub-log-{uuid.uuid4().hex}"
+        tmp.mkdir()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        log_path = tmp / "provider.log"
+        secret = "sk-no-debe-aparecer-9876"
+        dlg, _ = self.make_dialog(log_path=log_path)
+        card = dlg.cards["deepseek"]
+        card.key_edit.setText(secret)
+        dlg._save_provider("deepseek")
+        self.wait_idle(dlg)
+        text = log_path.read_text(encoding="utf-8")
+        self.assertIn("save-start provider=deepseek", text)
+        self.assertIn("save-ok provider=deepseek", text)
+        self.assertNotIn(secret, text)
 
     def test_delete_key_removes_it_and_hides_value(self):
         secret = "sk-borrar-abcdef"
@@ -181,6 +296,7 @@ class ProviderDialogTests(unittest.TestCase):
         card = dlg.cards["deepseek"]
         card.key_edit.setText(secret)
         dlg._save_provider("deepseek")
+        self.wait_idle(dlg)
         self.assertIsNone(store.get("deepseek"))
         self.assertNotIn(secret, card.test_status.text())
         self.assertIn("No se pudo guardar", card.test_status.text())

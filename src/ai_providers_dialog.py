@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import csv
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -30,7 +31,6 @@ from .ai_catalog import PROVIDER_SPECS
 from .ai_providers import create_ai_client
 
 PROVIDER_ORDER = ("deepseek", "gemini", "alibaba")
-FILE_DIALOG_OPTIONS = QFileDialog.Option.DontUseNativeDialog
 
 
 def parse_plain_key_file(path: str) -> str:
@@ -141,7 +141,10 @@ class _ProviderCard:
         layout.addLayout(buttons)
 
     def set_busy(self, busy: bool) -> None:
-        for widget in (self.import_btn, self.test_btn, self.save_btn, self.delete_btn):
+        widgets = [self.import_btn, self.test_btn, self.save_btn, self.delete_btn, self.key_edit]
+        if self.base_url_edit is not None:
+            widgets.append(self.base_url_edit)
+        for widget in widgets:
             widget.setEnabled(not busy)
 
 
@@ -149,6 +152,8 @@ class AIProvidersDialog(QDialog):
     """Configura las API keys y URLs de los proveedores de IA."""
 
     test_finished = Signal(str, bool, str)
+    save_finished = Signal(str, bool, str)
+    import_finished = Signal(str, object, str)
 
     def __init__(
         self,
@@ -156,6 +161,7 @@ class AIProvidersDialog(QDialog):
         secret_store: Any = None,
         provider_settings: Optional[Dict[str, Any]] = None,
         settings_changed_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        diagnostic_log_path: Optional[Any] = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("Proveedores de IA")
@@ -165,6 +171,11 @@ class AIProvidersDialog(QDialog):
         self.secret_store = secret_store
         self._settings: Dict[str, Any] = copy.deepcopy(provider_settings or {})
         self._settings_changed_callback = settings_changed_callback
+        self._diagnostic_log_path = (
+            Path(diagnostic_log_path) if diagnostic_log_path else None
+        )
+        self._pending_saves: Dict[str, Dict[str, Any]] = {}
+        self._pending_imports: Dict[str, str] = {}
         self.cards: Dict[str, _ProviderCard] = {}
 
         root = QVBoxLayout(self)
@@ -177,6 +188,8 @@ class AIProvidersDialog(QDialog):
         root.addWidget(intro)
 
         self.test_finished.connect(self._on_test_finished)
+        self.save_finished.connect(self._on_save_finished)
+        self.import_finished.connect(self._on_import_finished)
 
         for provider in PROVIDER_ORDER:
             spec = PROVIDER_SPECS[provider]
@@ -237,70 +250,112 @@ class AIProvidersDialog(QDialog):
         label.setText(text)
         label.setStyleSheet(f"color: {color};")
 
+    def _log_provider_event(self, message: str) -> None:
+        """Diagnóstico local sin secretos (solo si la App dio una ruta)."""
+        if self._diagnostic_log_path is None:
+            return
+        try:
+            self._diagnostic_log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self._diagnostic_log_path, "a", encoding="utf-8") as handle:
+                handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------- save
+    def _apply_base_url(self, provider: str, base_url: str) -> bool:
+        """Aplica un cambio de Base URL a la configuración en memoria."""
+        card = self.cards[provider]
+        if card.base_url_edit is None:
+            return False
+        if base_url:
+            self._settings.setdefault(provider, {})["base_url"] = base_url
+            return True
+        if provider in self._settings and "base_url" in self._settings[provider]:
+            self._settings[provider].pop("base_url", None)
+            return True
+        return False
+
+    def _invoke_settings_callback(self) -> Optional[str]:
+        """Persiste la configuración no secreta; devuelve error saneado o None."""
+        if self._settings_changed_callback is None:
+            return None
+        try:
+            self._settings_changed_callback(copy.deepcopy(self._settings))
+            return None
+        except Exception as e:
+            return _safe_error_text(e)
+
+    def _emit_save_finished(self, provider: str, ok: bool, message: str) -> None:
+        try:
+            self.save_finished.emit(provider, ok, message)
+        except RuntimeError:
+            pass
+
+    def _save_key_worker(self, provider: str, key: str) -> None:
+        """Cifra y guarda la clave fuera del hilo de la interfaz."""
+        started = time.monotonic()
+        try:
+            self.secret_store.set(provider, key)
+        except Exception as e:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            self._log_provider_event(
+                f"save-secret-failed provider={provider} "
+                f"type={type(e).__name__} elapsed_ms={elapsed_ms}"
+            )
+            self._emit_save_finished(provider, False, _safe_error_text(e, key))
+            return
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        self._log_provider_event(
+            f"save-secret-ok provider={provider} elapsed_ms={elapsed_ms}"
+        )
+        self._emit_save_finished(provider, True, "")
+
     def _save_provider(self, provider: str) -> None:
         card = self.cards[provider]
+        if provider in self._pending_saves:
+            self._set_test_status(
+                provider, "Ya se está guardando la clave; espera a que termine.", "gray"
+            )
+            return
+        if provider in self._pending_imports:
+            self._set_test_status(
+                provider, "Se está leyendo un archivo para este proveedor; espera.", "gray"
+            )
+            return
         key = card.key_edit.text().strip()
         base_url = card.base_url_edit.text().strip() if card.base_url_edit is not None else ""
-        saved_something = False
 
         if key:
             if self.secret_store is None:
                 self._set_test_status(provider, "No hay almacén de claves disponible.", "red")
                 return
-            try:
-                self.secret_store.set(provider, key)
-            except Exception as e:
-                # No mostrar el texto de la clave en ningún caso.
+            self._pending_saves[provider] = {"base_url": base_url}
+            card.set_busy(True)
+            self._set_test_status(provider, "Guardando clave cifrada…", "gray")
+            self._log_provider_event(f"save-start provider={provider}")
+            threading.Thread(
+                target=self._save_key_worker,
+                args=(provider, key),
+                daemon=True,
+                name="FacileEpubKeySave",
+            ).start()
+            return
+
+        saved_something = self._apply_base_url(provider, base_url)
+        if saved_something:
+            error = self._invoke_settings_callback()
+            if error:
+                self._log_provider_event(f"save-settings-failed provider={provider}")
                 self._set_test_status(
                     provider,
-                    "No se pudo guardar la clave: " + _safe_error_text(e, key),
+                    "No se pudo guardar la configuración: " + error,
                     "red",
                 )
                 return
-            card.key_edit.clear()
-            saved_something = True
-
-        if card.base_url_edit is not None:
             if base_url:
-                self._settings.setdefault(provider, {})["base_url"] = base_url
-                saved_something = True
+                self._set_test_status(provider, "URL base guardada.", "green")
             else:
-                # No borrar silenciosamente una URL guardada si el usuario no la
-                # tocó; si la vació explícitamente, se elimina.
-                if provider in self._settings and "base_url" in self._settings[provider]:
-                    self._settings[provider].pop("base_url", None)
-                    saved_something = True
-
-        if saved_something and self._settings_changed_callback is not None:
-            try:
-                self._settings_changed_callback(copy.deepcopy(self._settings))
-            except Exception as e:
-                self._set_test_status(
-                    provider,
-                    "No se pudo guardar la configuración: " + _safe_error_text(e),
-                    "red",
-                )
-                return
-
-        if key:
-            self._refresh_key_status(provider)
-            saved_url = self._settings.get(provider, {}).get("base_url", "")
-            if (
-                provider == "alibaba"
-                and card.base_url_edit is not None
-                and not card.base_url_edit.text().strip()
-                and not saved_url
-            ):
-                self._set_test_status(
-                    provider,
-                    "Clave guardada. Falta la URL base del workspace para poder usarla.",
-                    "orange",
-                )
-            else:
-                self._set_test_status(provider, "Clave guardada. Puedes probar la conexión.", "green")
-        elif base_url and card.base_url_edit is not None:
-            self._set_test_status(provider, "URL base guardada.", "green")
+                self._set_test_status(provider, "URL base eliminada.", "green")
         else:
             self._set_test_status(
                 provider,
@@ -308,6 +363,53 @@ class AIProvidersDialog(QDialog):
                 "gray",
             )
 
+    def _on_save_finished(self, provider: str, ok: bool, message: str) -> None:
+        pending = self._pending_saves.pop(provider, None)
+        card = self.cards.get(provider)
+        if card is None:
+            return
+        card.set_busy(False)
+        if not ok:
+            self._log_provider_event(f"save-failed provider={provider}")
+            self._set_test_status(
+                provider,
+                "No se pudo guardar la clave: " + (message or "error desconocido"),
+                "red",
+            )
+            return
+
+        card.key_edit.clear()
+        if card.base_url_edit is not None:
+            base_url = str((pending or {}).get("base_url", ""))
+            self._apply_base_url(provider, base_url)
+        saved_url = self._settings.get(provider, {}).get("base_url", "")
+        callback_error = self._invoke_settings_callback()
+        self._refresh_key_status(provider)
+        if callback_error:
+            self._log_provider_event(f"save-settings-failed provider={provider}")
+            self._set_test_status(
+                provider,
+                "La clave se guardó, pero no se pudo guardar la configuración: "
+                + callback_error,
+                "red",
+            )
+            return
+        if (
+            provider == "alibaba"
+            and card.base_url_edit is not None
+            and not card.base_url_edit.text().strip()
+            and not saved_url
+        ):
+            self._set_test_status(
+                provider,
+                "Clave guardada. Falta la URL base del workspace para poder usarla.",
+                "orange",
+            )
+        else:
+            self._set_test_status(
+                provider, "Clave guardada. Puedes probar la conexión.", "green"
+            )
+        self._log_provider_event(f"save-ok provider={provider}")
     # ----------------------------------------------------------------- delete
     def _delete_provider(self, provider: str) -> None:
         answer = QMessageBox.question(
@@ -336,35 +438,47 @@ class AIProvidersDialog(QDialog):
         self._set_test_status(provider, "Clave eliminada.", "gray")
 
     # ---------------------------------------------------------------- import
+    def _emit_import_finished(self, provider: str, payload: Any, error: str) -> None:
+        try:
+            self.import_finished.emit(provider, payload, error)
+        except RuntimeError:
+            pass
+
+    def _import_worker(self, provider: str, path: str) -> None:
+        """Lee y parsea el archivo fuera del hilo de la interfaz."""
+        started = time.monotonic()
+        try:
+            if provider == "alibaba":
+                payload = parse_alibaba_csv(path)
+            else:
+                payload = parse_plain_key_file(path)
+        except Exception as e:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            self._log_provider_event(
+                f"import-failed provider={provider} type={type(e).__name__} "
+                f"elapsed_ms={elapsed_ms}"
+            )
+            self._emit_import_finished(provider, None, _safe_error_text(e))
+            return
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        self._log_provider_event(
+            f"import-ok provider={provider} elapsed_ms={elapsed_ms}"
+        )
+        self._emit_import_finished(provider, payload, "")
+
     def _import_provider(self, provider: str) -> None:
         card = self.cards[provider]
+        if provider in self._pending_saves or provider in self._pending_imports:
+            self._set_test_status(
+                provider, "Ya hay una operación en curso para este proveedor; espera.", "gray"
+            )
+            return
         if provider == "alibaba":
             path, _ = QFileDialog.getOpenFileName(
                 self,
                 "Importar CSV de Alibaba",
                 "",
                 "CSV (*.csv);;Todos los archivos (*)",
-                options=FILE_DIALOG_OPTIONS,
-            )
-            if not path:
-                return
-            try:
-                data = parse_alibaba_csv(path)
-            except Exception as e:
-                self._set_test_status(
-                    provider, "No se pudo leer el CSV: " + _safe_error_text(e), "red"
-                )
-                return
-            if not data.get("api_key"):
-                self._set_test_status(provider, "El CSV no contiene una clave apiKey.", "red")
-                return
-            card.key_edit.setText(data["api_key"])
-            if card.base_url_edit is not None and data.get("base_url"):
-                card.base_url_edit.setText(data["base_url"])
-            self._set_test_status(
-                provider,
-                "Datos del CSV cargados. Revisa la URL y pulsa Guardar.",
-                "gray",
             )
         else:
             path, _ = QFileDialog.getOpenFileName(
@@ -372,23 +486,62 @@ class AIProvidersDialog(QDialog):
                 f"Importar clave de {PROVIDER_SPECS[provider].label}",
                 "",
                 "Texto (*.txt);;Todos los archivos (*)",
-                options=FILE_DIALOG_OPTIONS,
             )
-            if not path:
-                return
-            try:
-                key = parse_plain_key_file(path)
-            except Exception as e:
+        if not path:
+            return
+        self._pending_imports[provider] = path
+        card.set_busy(True)
+        self._set_test_status(provider, "Leyendo archivo…", "gray")
+        self._log_provider_event(f"import-start provider={provider}")
+        threading.Thread(
+            target=self._import_worker,
+            args=(provider, path),
+            daemon=True,
+            name="FacileEpubKeyImport",
+        ).start()
+
+    def _on_import_finished(self, provider: str, payload: Any, error: str) -> None:
+        self._pending_imports.pop(provider, None)
+        card = self.cards.get(provider)
+        if card is None:
+            return
+        card.set_busy(False)
+        if error:
+            label = (
+                "No se pudo leer el CSV: "
+                if provider == "alibaba"
+                else "No se pudo leer el archivo: "
+            )
+            self._set_test_status(provider, label + error, "red")
+            return
+        if provider == "alibaba":
+            data = payload if isinstance(payload, dict) else {}
+            if not data.get("api_key"):
                 self._set_test_status(
-                    provider, "No se pudo leer el archivo: " + _safe_error_text(e), "red"
+                    provider, "El CSV no contiene una clave apiKey.", "red"
                 )
                 return
+            card.key_edit.setText(str(data["api_key"]))
+            if card.base_url_edit is not None and data.get("base_url"):
+                card.base_url_edit.setText(str(data["base_url"]))
+            self._set_test_status(
+                provider,
+                "Datos del CSV cargados. Revisa la URL y pulsa Guardar.",
+                "gray",
+            )
+        else:
+            key = str(payload or "").strip()
             if not key:
-                self._set_test_status(provider, "El archivo no contiene una clave.", "red")
+                self._set_test_status(
+                    provider, "El archivo no contiene una clave.", "red"
+                )
                 return
             card.key_edit.setText(key)
-            self._set_test_status(provider, "Clave cargada. Pulsa Guardar para cifrarla.", "gray")
-
+            self._set_test_status(
+                provider,
+                "Clave cargada. Pulsa Guardar para cifrarla.",
+                "gray",
+            )
     # ------------------------------------------------------------------- test
     def _provider_url(self, provider: str) -> Optional[str]:
         spec = PROVIDER_SPECS[provider]
@@ -467,10 +620,34 @@ class AIProvidersDialog(QDialog):
         self._set_test_status(provider, message, color)
 
     # --------------------------------------------------------------- cleanup
+    def _ensure_no_pending_save(self) -> bool:
+        """Evita cerrar mientras un hilo de guardado puede mantener el almacén ocupado."""
+        if not self._pending_saves:
+            return True
+        for provider in list(self._pending_saves):
+            if provider in self.cards:
+                self._set_test_status(
+                    provider,
+                    "Guardando la clave cifrada; espera a que termine antes de cerrar.",
+                    "gray",
+                )
+        return False
+
+    def closeEvent(self, event) -> None:
+        if not self._ensure_no_pending_save():
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def reject(self) -> None:
-        # Si hay una prueba en curso, sus señales pueden llegar con el diálogo
-        # aún vivo; cerrar es seguro porque no se modifica nada desde el hilo.
+        # Una prueba/importación en curso no bloquea el cierre: no modifican el
+        # almacén. Un guardado sí, para no dejar el RLock retenido si Windows
+        # tarda en cifrar.
+        if not self._ensure_no_pending_save():
+            return
         super().reject()
 
     def accept(self) -> None:
+        if not self._ensure_no_pending_save():
+            return
         super().accept()

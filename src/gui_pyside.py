@@ -2517,6 +2517,7 @@ class App(QMainWindow):
                 secret_store=self.secret_store,
                 provider_settings=self.ai_provider_settings,
                 settings_changed_callback=self._save_ai_provider_settings,
+                diagnostic_log_path=Path.home() / ".facilepub_provider.log",
             )
             dlg.exec_()
             self._update_ai_providers_button()
