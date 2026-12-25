@@ -1,4 +1,3 @@
-from deep_translator import GoogleTranslator, LibreTranslator
 import importlib
 from typing import List, Callable, Optional, Dict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -12,7 +11,7 @@ import json
 import hashlib
 import requests
 from pathlib import Path
-from collections import deque
+from collections import OrderedDict, deque
 
 try:
     from .results import TranslationStats
@@ -36,6 +35,14 @@ GOOGLE_DAILY_LIMIT = 200000  # caracteres estimados por día (límite blando)
 GOOGLE_RATE_LIMIT_DELAY = 0.6  # segundos mínimos entre requests Google (ajustable)
 GOOGLE_MAX_CHUNK_CHARS = 4500  # máximo caracteres por request (conservador)
 GOOGLE_MAX_WORKERS = 2  # máximo hilos paralelos para Google (reduce rate-limiting)
+GOOGLE_BATCH_SEPARATOR = "\n<<<|||>>>\n"  # separador entre párrafos en un lote
+GOOGLE_BATCH_MAX_ITEMS = 150  # párrafos por chunk lógico de Google
+GOOGLE_BREAKER_FAILURE_THRESHOLD = 5  # fallos reintentables seguidos antes de abortar
+GOOGLE_BREAKER_BLOCK_SECONDS = 300.0  # tiempo que se recuerda un bloqueo de Google
+CACHE_MAX_ENTRIES = 50000
+CACHE_TRIM_TO = 40000
+CACHE_SAVE_INTERVAL_SECONDS = 30.0
+USAGE_SAVE_INTERVAL_SECONDS = 5.0
 
 # Endpoints JSON públicos. El primero es el principal; el segundo se
 # usa como respaldo automático si el primero responde 429 o 5xx.
@@ -50,8 +57,123 @@ _THREAD_LOCAL = threading.local()
 _USAGE_LOCK = threading.Lock()
 _CACHE_LOCK = threading.Lock()
 _google_usage = None
-_translation_cache: Dict[str, str] = {}
+_translation_cache: "OrderedDict[str, str]" = OrderedDict()
 _cache_loaded = False
+_cache_dirty = False
+_cache_last_save = 0.0
+_usage_dirty = False
+_usage_last_save = 0.0
+_GOOGLE_BREAKER_LOCK = threading.Lock()
+_GOOGLE_BLOCKED_UNTIL = 0.0
+
+
+def _atomic_write_json(path: Path, data, indent=None) -> None:
+    """Escribe un JSON de forma atómica (temporal en el mismo directorio + replace)."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(
+            json.dumps(data, ensure_ascii=False, indent=indent), encoding="utf-8"
+        )
+        os.replace(tmp, path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def reset_google_breaker_state() -> None:
+    """Limpia el estado global del cortacircuitos de Google (útil en pruebas)."""
+    global _GOOGLE_BLOCKED_UNTIL
+    with _GOOGLE_BREAKER_LOCK:
+        _GOOGLE_BLOCKED_UNTIL = 0.0
+
+
+class GoogleCircuitOpenError(RuntimeError):
+    """Se lanza cuando el cortacircuitos de Google decide abortar la traducción."""
+
+
+class TranslationCancelledError(Exception):
+    """Excepción interna para cortar peticiones cuando el usuario cancela."""
+
+
+class GoogleCircuitBreaker:
+    """Cortacircuitos y cooldown compartido entre los hilos de una traducción.
+
+    Cuenta fallos reintentables consecutivos (429/5xx/red). Un éxito reinicia el
+    contador. Al alcanzar el umbral se abre el circuito, se comparte un mensaje
+    claro y se recuerda el bloqueo a nivel de módulo durante unos minutos para
+    que la siguiente traducción no vuelva a insistir contra Google.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._failures = 0
+        self._cooldown_until = 0.0
+        self._open = False
+        self._reason = None
+        now = time.monotonic()
+        with _GOOGLE_BREAKER_LOCK:
+            remaining = _GOOGLE_BLOCKED_UNTIL - now
+        if remaining > 0:
+            self._open = True
+            self._reason = (
+                "Google está temporalmente bloqueado tras varios errores 429/5xx; "
+                f"espera ~{int(remaining) + 1}s o usa Ollama/LibreTranslate."
+            )
+
+    @property
+    def is_open(self) -> bool:
+        return self._open
+
+    @property
+    def failures(self) -> int:
+        with self._lock:
+            return self._failures
+
+    def check(self) -> None:
+        if self._open:
+            raise GoogleCircuitOpenError(self._reason or "Cortacircuitos de Google abierto.")
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._failures = 0
+
+    def record_failure(self, retry_delay: float = 0.0) -> None:
+        global _GOOGLE_BLOCKED_UNTIL
+        with self._lock:
+            self._failures += 1
+            if retry_delay > 0:
+                self._cooldown_until = max(
+                    self._cooldown_until, time.monotonic() + retry_delay
+                )
+            if self._failures >= GOOGLE_BREAKER_FAILURE_THRESHOLD:
+                self._open = True
+                self._reason = (
+                    "Google bloqueó o limitó las peticiones (errores 429/5xx repetidos). "
+                    "Se detuvo la traducción para no empeorar el bloqueo; "
+                    "espera unos minutos o usa Ollama/LibreTranslate."
+                )
+                with _GOOGLE_BREAKER_LOCK:
+                    _GOOGLE_BLOCKED_UNTIL = max(
+                        _GOOGLE_BLOCKED_UNTIL,
+                        time.monotonic() + GOOGLE_BREAKER_BLOCK_SECONDS,
+                    )
+
+    def wait_for_cooldown(self, stop_event=None) -> None:
+        """Espera al cooldown compartido; sale antes si se cancela."""
+        while True:
+            with self._lock:
+                remaining = self._cooldown_until - time.monotonic()
+            if remaining <= 0:
+                return
+            wait_for = min(remaining, 0.5)
+            if stop_event is not None:
+                if stop_event.wait(wait_for):
+                    return
+            else:
+                time.sleep(wait_for)
 
 
 def _load_google_usage():
@@ -79,9 +201,20 @@ def _save_google_usage():
     try:
         if _google_usage is None:
             return
-        GOOGLE_USAGE_FILE.write_text(json.dumps(_google_usage, ensure_ascii=False, indent=2), encoding='utf-8')
+        _atomic_write_json(GOOGLE_USAGE_FILE, _google_usage, indent=2)
     except Exception:
         pass
+
+
+def flush_google_usage():
+    """Persiste el contador de uso si hay cambios pendientes."""
+    global _usage_dirty, _usage_last_save
+    with _USAGE_LOCK:
+        if not _usage_dirty:
+            return
+        _save_google_usage()
+        _usage_dirty = False
+        _usage_last_save = time.monotonic()
 
 
 def get_google_request_usage():
@@ -90,7 +223,12 @@ def get_google_request_usage():
 
 
 def increment_google_request_count(amount: int = 1, chars: int = 0):
-    """Incrementa el contador de requests y caracteres de Google."""
+    """Incrementa el contador de requests y caracteres de Google en memoria.
+
+    El volcado a disco se hace como mucho cada USAGE_SAVE_INTERVAL_SECONDS;
+    flush_google_usage() fuerza el guardado al terminar una traducción.
+    """
+    global _usage_dirty, _usage_last_save
     with _USAGE_LOCK:
         usage = _load_google_usage()
         today = datetime.date.today().isoformat()
@@ -100,7 +238,12 @@ def increment_google_request_count(amount: int = 1, chars: int = 0):
             usage['chars'] = 0
         usage['count'] = max(0, usage.get('count', 0) + amount)
         usage['chars'] = usage.get('chars', 0) + chars
-        _save_google_usage()
+        _usage_dirty = True
+        now = time.monotonic()
+        if now - _usage_last_save >= USAGE_SAVE_INTERVAL_SECONDS:
+            _save_google_usage()
+            _usage_dirty = False
+            _usage_last_save = now
         return usage['count']
 
 
@@ -302,6 +445,40 @@ def google_translate_text(text: str, source_lang: str = 'auto', target_lang: str
     return ' '.join(translated_parts)
 
 
+def google_pack_batches(texts: List[str], max_chars: int = GOOGLE_MAX_CHUNK_CHARS) -> List[List[int]]:
+    """Agrupa índices de textos en lotes cuyo join con el separador <= max_chars."""
+    batches: List[List[int]] = []
+    current: List[int] = []
+    current_len = 0
+    sep_len = len(GOOGLE_BATCH_SEPARATOR)
+    for idx, text in enumerate(texts):
+        extra = len(text) + (sep_len if current else 0)
+        if current and current_len + extra > max_chars:
+            batches.append(current)
+            current = [idx]
+            current_len = len(text)
+        else:
+            current.append(idx)
+            current_len += extra
+    if current:
+        batches.append(current)
+    return batches
+
+
+def google_split_batch(translated: str, expected: int) -> Optional[List[str]]:
+    """Separa la respuesta de un lote por el separador; None si no coincide."""
+    if expected <= 0:
+        return []
+    if expected == 1:
+        text = (translated or "").strip()
+        return [text] if text else None
+    parts = re.split(r"\s*<<<\s*\|\|\|\s*>>>\s*", translated or "")
+    parts = [part.strip() for part in parts]
+    if len(parts) != expected or any(not part for part in parts):
+        return None
+    return parts
+
+
 def set_google_rate_delay(delay_seconds: float):
     """Permite ajustar el delay entre requests de Google desde la GUI."""
     global GOOGLE_RATE_LIMIT_DELAY
@@ -334,52 +511,69 @@ def _load_cache():
             return
         try:
             if GOOGLE_CACHE_FILE.exists():
-                _translation_cache = json.loads(GOOGLE_CACHE_FILE.read_text(encoding='utf-8'))
+                raw = json.loads(GOOGLE_CACHE_FILE.read_text(encoding='utf-8'))
+                if isinstance(raw, dict):
+                    _translation_cache = OrderedDict(raw)
+                else:
+                    _translation_cache = OrderedDict()
+            else:
+                _translation_cache = OrderedDict()
         except Exception:
-            _translation_cache = {}
+            _translation_cache = OrderedDict()
         _cache_loaded = True
 
 
 def _save_cache():
-    """Guarda el caché a disco (máximo 50000 entradas para no crecer infinitamente)."""
+    """Guarda el caché a disco (LRU: máximo CACHE_MAX_ENTRIES entradas)."""
+    global _cache_dirty, _cache_last_save
     try:
         with _CACHE_LOCK:
-            # Limitar tamaño del caché
-            if len(_translation_cache) > 50000:
-                # Conservar solo las entradas más recientes (simplificado: primeras 40000)
-                keys = list(_translation_cache.keys())[-40000:]
-                trimmed = {k: _translation_cache[k] for k in keys}
-                _translation_cache.clear()
-                _translation_cache.update(trimmed)
-            GOOGLE_CACHE_FILE.write_text(
-                json.dumps(_translation_cache, ensure_ascii=False), 
-                encoding='utf-8'
-            )
+            if len(_translation_cache) > CACHE_MAX_ENTRIES:
+                excess = len(_translation_cache) - CACHE_TRIM_TO
+                for _ in range(excess):
+                    _translation_cache.popitem(last=False)
+            _atomic_write_json(GOOGLE_CACHE_FILE, _translation_cache)
+            _cache_dirty = False
+            _cache_last_save = time.monotonic()
     except Exception:
         pass
 
 
 def cache_lookup(text: str, source_lang: str = "auto", target_lang: str = "es") -> Optional[str]:
-    """Busca una traducción en caché."""
-    _load_cache()
-    key = _cache_key(text, source_lang, target_lang)
-    return _translation_cache.get(key)
-
-
-def cache_store(text: str, translation: str, source_lang: str = "auto", target_lang: str = "es"):
-    """Almacena una traducción en caché."""
+    """Busca una traducción en caché (y la marca como reciente para el LRU)."""
     _load_cache()
     key = _cache_key(text, source_lang, target_lang)
     with _CACHE_LOCK:
+        value = _translation_cache.get(key)
+        if value is not None:
+            _translation_cache.move_to_end(key)
+        return value
+
+
+def cache_store(text: str, translation: str, source_lang: str = "auto", target_lang: str = "es"):
+    """Almacena una traducción en caché y la marca como reciente."""
+    global _cache_dirty, _cache_last_save
+    _load_cache()
+    key = _cache_key(text, source_lang, target_lang)
+    should_save = False
+    with _CACHE_LOCK:
         _translation_cache[key] = translation
-    # Guardar periódicamente (cada 100 nuevas entradas)
-    if len(_translation_cache) % 100 == 0:
+        _translation_cache.move_to_end(key)
+        _cache_dirty = True
+        now = time.monotonic()
+        if now - _cache_last_save >= CACHE_SAVE_INTERVAL_SECONDS:
+            _cache_last_save = now
+            should_save = True
+    if should_save:
         _save_cache()
 
 
 def flush_cache():
-    """Guarda el caché a disco explícitamente."""
-    _save_cache()
+    """Guarda el caché a disco explícitamente si hay cambios pendientes."""
+    with _CACHE_LOCK:
+        dirty = _cache_dirty
+    if dirty:
+        _save_cache()
 
 try:
     from .ollama_translator import (
@@ -462,6 +656,7 @@ def translate_text_to_spanish(
             # bloqueado con 429/captcha. Ver google_translate_text().
             translator = None
         elif current_model_to_use == "LibreTranslate":
+            from deep_translator import LibreTranslator
             translator = LibreTranslator(source='auto', target='es')
         elif current_model_to_use == "Argos":
             try:
@@ -532,48 +727,53 @@ def translate_text_to_spanish(
                 pass
             return 0.0  # no retry
 
-        def _do_translate_single_google(text: str) -> str:
-            """Traduce un solo texto con Google, usando rate limiter y caché."""
-            # 1. Verificar caché primero
-            cached = cache_lookup(text, "auto", "es")
-            if cached is not None:
-                return cached
-            
-            # 2. Esperar rate limiter
-            _google_rate_limiter.wait()
-            
-            # 3. Traducir con reintentos
+        breaker = GoogleCircuitBreaker()
+
+        def _google_request_with_retries(text: str) -> str:
+            """Una petición a Google con rate limiter, reintentos y cortacircuitos."""
             attempts = 0
             max_attempts = 4
-            base_delay = 1.0
             while True:
                 attempts += 1
+                breaker.check()
+                breaker.wait_for_cooldown(stop_event)
+                if stop_event and stop_event.is_set():
+                    raise TranslationCancelledError()
+                breaker.check()
+                _google_rate_limiter.wait()
+                if stop_event and stop_event.is_set():
+                    raise TranslationCancelledError()
+                breaker.check()
                 try:
                     request_start = time.monotonic()
                     translated = google_translate_text(text, source_lang='auto', target_lang='es')
                     elapsed = time.monotonic() - request_start
                     if logger and attempts > 1:
                         logger(f"Google request OK (attempt {attempts}, {elapsed:.2f}s)")
-                    
-                    # Guardar en caché
-                    cache_store(text, translated)
-                    
-                    # Contabilizar
-                    increment_google_request_count(1, len(text))
+                    breaker.record_success()
                     return translated
                 except Exception as e:
                     retry_delay = _should_retry_exception(e)
+                    if retry_delay > 0:
+                        breaker.record_failure(retry_delay)
+                        breaker.check()  # lanza GoogleCircuitOpenError si se abrió
                     if retry_delay <= 0 or attempts >= max_attempts:
                         _warn_google_block(e, logger)
                         raise
-                    sleep_time = retry_delay + random.uniform(0, 1)
-                    logger(f"Google rate-limit/error (attempt {attempts}/{max_attempts}). Esperando {sleep_time:.1f}s...")
-                    if stop_event:
-                        stop_event.wait(sleep_time)
-                        if stop_event.is_set():
-                            raise
-                    else:
-                        time.sleep(sleep_time)
+                    logger(
+                        f"Google rate-limit/error (attempt {attempts}/{max_attempts}). "
+                        f"Reintentando tras el cooldown compartido ({retry_delay:.1f}s)..."
+                    )
+
+        def _do_translate_single_google(text: str) -> str:
+            """Traduce un solo texto con Google, usando caché, rate limiter y cortacircuitos."""
+            cached = cache_lookup(text, "auto", "es")
+            if cached is not None:
+                return cached
+            translated = _google_request_with_retries(text)
+            cache_store(text, translated)
+            increment_google_request_count(1, len(text))
+            return translated
 
         def _do_translate_single(text: str) -> str:
             """Traduce un solo texto con el modelo actual."""
@@ -603,7 +803,7 @@ def translate_text_to_spanish(
                 use_rate_limit = False
             elif current_model_to_use == "Google":
                 max_chars = GOOGLE_MAX_CHUNK_CHARS
-                max_items = 30
+                max_items = GOOGLE_BATCH_MAX_ITEMS
                 max_threads = GOOGLE_MAX_WORKERS
                 use_rate_limit = True
             else:  # LibreTranslate
@@ -618,13 +818,15 @@ def translate_text_to_spanish(
             current_chars = 0
             start_idx = 0
 
+            chunk_sep_len = len(GOOGLE_BATCH_SEPARATOR) if current_model_to_use == "Google" else 0
             for i, text in enumerate(texts):
-                text_len = len(text)
-                if (current_chars + text_len > max_chars or len(current_chunk) >= max_items) and current_chunk:
+                text_len = len(text) + (chunk_sep_len if current_chunk else 0)
+                if current_chunk and (current_chars + text_len > max_chars or len(current_chunk) >= max_items):
                     chunks_with_indices.append((start_idx, current_chunk))
                     start_idx = i
                     current_chunk = []
                     current_chars = 0
+                    text_len = len(text)
                 current_chunk.append(text)
                 current_chars += text_len
             
@@ -675,26 +877,82 @@ def translate_text_to_spanish(
             slot_lock = threading.Lock()
             
             def _translate_chunk_google(start_index: int, chunk: List[str]) -> List[str]:
-                """Traduce un chunk con Google: itera texto por texto con rate limiting."""
-                results = []
-                total_chars = 0
-                for text in chunk:
+                """Traduce un chunk con Google agrupando párrafos en lotes (1 petición por lote).
+
+                Primero se sirven los textos en caché; los pendientes se empaquetan
+                en lotes cuyo join con GOOGLE_BATCH_SEPARATOR no supere
+                GOOGLE_MAX_CHUNK_CHARS. Si un lote no se puede separar o falla por
+                un error no fatal, se cae a traducción individual de ese lote.
+                """
+                results: List[Optional[str]] = [None] * len(chunk)
+                pending: List[tuple] = []
+                for i, text in enumerate(chunk):
                     if stop_event and stop_event.is_set():
                         stats.cancelled = True
-                        results.append(text)
+                        results[i] = text
                         continue
-                    try:
-                        # Rate limiter + caché + retry
-                        result = _do_translate_single_google(text)
-                        results.append(result)
-                        total_chars += len(text)
-                    except Exception as e:
-                        logger(f"Error traduciendo texto en bloque {start_index}: {e}")
-                        results.append(text)  # fallback: original
-                        stats.record_failure()
-                # Contabilizar el chunk completo como 1 request (más preciso para el contador)
-                # El contador ya se incrementa en _do_translate_single_google
-                return results
+                    cached = cache_lookup(text, "auto", "es")
+                    if cached is not None:
+                        results[i] = cached
+                    else:
+                        pending.append((i, text))
+
+                if pending:
+                    pending_texts = [t for _, t in pending]
+                    for idx_group in google_pack_batches(pending_texts):
+                        batch = [pending[j] for j in idx_group]
+                        if stop_event and stop_event.is_set():
+                            stats.cancelled = True
+                            for i, text in batch:
+                                if results[i] is None:
+                                    results[i] = text
+                            continue
+                        if len(batch) == 1:
+                            i, text = batch[0]
+                            try:
+                                results[i] = _do_translate_single_google(text)
+                            except (GoogleCircuitOpenError, TranslationCancelledError):
+                                raise
+                            except Exception as e:
+                                logger(f"Error traduciendo texto en bloque {start_index}: {e}")
+                                results[i] = text
+                                stats.record_failure()
+                            continue
+                        combined = GOOGLE_BATCH_SEPARATOR.join(t for _, t in batch)
+                        try:
+                            translated_combined = _google_request_with_retries(combined)
+                            parts = google_split_batch(translated_combined, len(batch))
+                            if parts is None:
+                                raise ValueError(
+                                    "La respuesta por lotes no se pudo separar en el mismo número de segmentos"
+                                )
+                            for (i, text), part in zip(batch, parts):
+                                results[i] = part
+                                cache_store(text, part)
+                            increment_google_request_count(1, len(combined))
+                        except (GoogleCircuitOpenError, TranslationCancelledError):
+                            raise
+                        except Exception as e:
+                            logger(
+                                f"Error en lote Google (bloque {start_index}): {e}. "
+                                "Se reintenta párrafo a párrafo."
+                            )
+                            for j, (i, text) in enumerate(batch):
+                                if stop_event and stop_event.is_set():
+                                    stats.cancelled = True
+                                    for k, tk in batch[j:]:
+                                        if results[k] is None:
+                                            results[k] = tk
+                                    break
+                                try:
+                                    results[i] = _do_translate_single_google(text)
+                                except (GoogleCircuitOpenError, TranslationCancelledError):
+                                    raise
+                                except Exception as e2:
+                                    logger(f"Error traduciendo texto en bloque {start_index}: {e2}")
+                                    results[i] = text
+                                    stats.record_failure()
+                return [r if r is not None else chunk[i] for i, r in enumerate(results)]
 
             def _translate_chunk_generic(start_index: int, chunk: List[str]) -> List[str]:
                 """Traduce un chunk con Ollama o LibreTranslate."""
@@ -759,22 +1017,29 @@ def translate_text_to_spanish(
             # Ejecutar con ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=worker_count) as executor:
                 future_to_chunk = {
-                    executor.submit(_worker_wrapper, s, c): (s, c) 
+                    executor.submit(_worker_wrapper, s, c): (s, c)
                     for s, c in chunks_with_indices
                 }
                 completed_chunks = 0
                 total_chunks = len(chunks_with_indices)
-                
+                aborted = False
+
                 for future in as_completed(future_to_chunk):
                     if stop_event and stop_event.is_set():
+                        stats.cancelled = True
                         break
                     start, chunk = future_to_chunk[future]
                     try:
                         result_chunk = future.result()
-                        for idx, translated_text in enumerate(result_chunk):
-                            if start + idx < len(translated_all):
-                                translated_all[start + idx] = translated_text
-                        completed_chunks += 1
+                    except GoogleCircuitOpenError as e:
+                        stats.error = str(e)
+                        stats.failed = stats.total
+                        logger(f"Traducción abortada: {e}")
+                        aborted = True
+                        break
+                    except TranslationCancelledError:
+                        stats.cancelled = True
+                        break
                     except Exception as e:
                         logger(f"Error en bloque {start}: {e}")
                         # Fallback individual
@@ -784,6 +1049,15 @@ def translate_text_to_spanish(
                                 break
                             try:
                                 translated_all[start + idx] = _do_translate_single(text)
+                            except GoogleCircuitOpenError as e2:
+                                stats.error = str(e2)
+                                stats.failed = stats.total
+                                logger(f"Traducción abortada: {e2}")
+                                aborted = True
+                                break
+                            except TranslationCancelledError:
+                                stats.cancelled = True
+                                break
                             except Exception:
                                 translated_all[start + idx] = text
                                 stats.record_failure()
@@ -792,18 +1066,32 @@ def translate_text_to_spanish(
                             status_callback({'id': start, 'status': 'finished',
                                             'model': current_model_to_use, 'elapsed': 0,
                                             'error': True})
+                        if aborted:
+                            break
+                    else:
+                        for idx, translated_text in enumerate(result_chunk):
+                            if start + idx < len(translated_all):
+                                translated_all[start + idx] = translated_text
+                        completed_chunks += 1
 
-                    if progress_callback:
+                    if progress_callback and not aborted:
                         done = sum(1 for x in translated_all if x is not None)
                         progress_callback(done, len(texts))
-            
+
+            # Guardar caché/contador al finalizar (incluso si se abortó o canceló)
+            if current_model_to_use == 'Google':
+                flush_cache()
+                flush_google_usage()
+
+            if stats.error:
+                return [t if t is not None else texts[i] for i, t in enumerate(translated_all)]
+
             if stop_event and stop_event.is_set():
                 stats.cancelled = True
                 return texts
-            
-            # Guardar caché al finalizar
-            if current_model_to_use == 'Google':
-                flush_cache()
+
+            if stats.cancelled:
+                return texts
 
             return [t if t is not None else texts[i] for i, t in enumerate(translated_all)]
 
@@ -814,24 +1102,47 @@ def translate_text_to_spanish(
         for i, text in enumerate(texts):
             if stop_event and stop_event.is_set():
                 stats.cancelled = True
+                if current_model_to_use == 'Google':
+                    flush_cache()
+                    flush_google_usage()
                 return texts
             try:
                 results.append(_do_translate_single(text))
+            except GoogleCircuitOpenError as e:
+                stats.error = str(e)
+                stats.failed = stats.total
+                logger(f"Traducción abortada: {e}")
+                break
+            except TranslationCancelledError:
+                stats.cancelled = True
+                break
             except Exception as e:
                 logger(f"Error traduciendo texto {i}: {e}")
                 results.append(text)
                 stats.record_failure()
             if progress_callback:
                 progress_callback(i + 1, len(texts))
-        
+
+        if len(results) < len(texts):
+            results.extend(texts[len(results):])
+
         if current_model_to_use == 'Google':
             flush_cache()
+            flush_google_usage()
+        if stats.cancelled:
+            return texts
         return results
-        
+
     except Exception as e:
         stats.error = str(e)
         stats.failed = stats.total
         logger(f"An error occurred during the translation setup: {e}")
+        if current_model_to_use == 'Google':
+            try:
+                flush_cache()
+                flush_google_usage()
+            except Exception:
+                pass
         return texts
 
 if __name__ == '__main__':

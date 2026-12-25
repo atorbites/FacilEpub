@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from PySide6 import QtWidgets
 from bs4 import BeautifulSoup
 
@@ -24,6 +25,7 @@ from .translator import (
     set_google_rate_delay,
     get_google_rate_delay,
     GOOGLE_RATE_LIMIT_DELAY,
+    GOOGLE_MAX_CHUNK_CHARS,
 )
 from .pdf_handler import extract_text_from_pdf
 from .epub_handler import translate_epub, create_epub_from_texts
@@ -144,6 +146,33 @@ def build_book_info_html(metadata: dict) -> str:
 
 
 # ========== Language Detection and Character Counting ==========
+_LANGDETECT_LOCK = threading.Lock()
+_LANGUAGE_NAMES = {
+    'en': 'English (EN)',
+    'es': 'Español (ES)',
+    'ja': '日本語 (JA)',
+    'zh-cn': '中文简化 (ZH)',
+    'zh-tw': '中文繁體 (ZH)',
+    'fr': 'Français (FR)',
+    'de': 'Deutsch (DE)',
+    'it': 'Italiano (IT)',
+    'pt': 'Português (PT)',
+    'ru': 'Русский (RU)',
+    'ko': '한국어 (KO)',
+    'ar': 'العربية (AR)',
+}
+
+
+def _map_language_code(lang_code: str) -> str:
+    return _LANGUAGE_NAMES.get(lang_code, lang_code.upper())
+
+
+def _detect_language_code(sample: str) -> str:
+    """langdetect no es seguro en frío con varios hilos; serializamos la carga."""
+    with _LANGDETECT_LOCK:
+        return detect(sample)
+
+
 def detect_document_language(file_path: str) -> str:
     """Detecta el idioma del documento. Mejora: lee más contenido para mejor precisión."""
     try:
@@ -182,22 +211,8 @@ def detect_document_language(file_path: str) -> str:
         if not sample or len(sample.strip()) < 30:
             return "No determinado"
         
-        lang_code = detect(sample)
-        lang_map = {
-            'en': 'English (EN)',
-            'es': 'Español (ES)',
-            'ja': '日本語 (JA)',
-            'zh-cn': '中文简化 (ZH)',
-            'zh-tw': '中文繁體 (ZH)',
-            'fr': 'Français (FR)',
-            'de': 'Deutsch (DE)',
-            'it': 'Italiano (IT)',
-            'pt': 'Português (PT)',
-            'ru': 'Русский (RU)',
-            'ko': '한국어 (KO)',
-            'ar': 'العربية (AR)',
-        }
-        return lang_map.get(lang_code, lang_code.upper())
+        lang_code = _detect_language_code(sample)
+        return _map_language_code(lang_code)
     except LangDetectException:
         return "No determinado"
     except Exception as e:
@@ -231,6 +246,54 @@ def count_document_characters(file_path: str) -> int:
         return 0
 
 
+def analyze_document(file_path: str) -> dict:
+    """Analiza un EPUB/PDF una sola vez y devuelve {'lang': str, 'chars': int}.
+
+    Antes la GUI leía y parseaba cada archivo dos veces (idioma y conteo) en
+    hilos independientes; ahora es una sola lectura/parseo por archivo.
+    """
+    lang = "Error"
+    chars = 0
+    try:
+        if file_path.lower().endswith('.pdf'):
+            pages = extract_text_from_pdf(file_path)
+            sample = ' '.join(pages[:min(10, len(pages))]) if pages else ''
+            chars = len(' '.join(pages)) if pages else 0
+        else:
+            book = epub.read_epub(file_path)
+            items = [item for item in book.get_items_of_type(ebooklib.ITEM_DOCUMENT)]
+            sample_parts = []
+            all_parts = []
+            for item in items:
+                try:
+                    content = item.get_content()
+                    if content is None:
+                        continue
+                    if isinstance(content, (bytes, bytearray)):
+                        content = content.decode('utf-8', errors='ignore')
+                    soup = BeautifulSoup(content, 'html.parser')
+                    text = soup.get_text()
+                    if text.strip():
+                        all_parts.append(text)
+                        if len(sample_parts) < 15:
+                            sample_parts.append(text)
+                except Exception:
+                    continue
+            sample = ' '.join(sample_parts)
+            chars = len(' '.join(all_parts))
+
+        if not sample or len(sample.strip()) < 30:
+            lang = "No determinado"
+        else:
+            try:
+                lang = _map_language_code(_detect_language_code(sample))
+            except LangDetectException:
+                lang = "No determinado"
+    except Exception:
+        lang = "Error"
+    return {'lang': lang, 'chars': chars}
+
+
 def format_char_count(count: int) -> str:
     """Formatea el contador de caracteres."""
     if count == 0:
@@ -244,12 +307,16 @@ def format_char_count(count: int) -> str:
 
 
 def estimate_google_request_usage(char_count: int) -> str:
-    """Estimación aproximada de solicitudes Google necesarias para el documento."""
+    """Estimación aproximada de solicitudes Google necesarias para el documento.
+
+    Con el batching de la Ola 2 cada petición agrupa párrafos hasta
+    GOOGLE_MAX_CHUNK_CHARS (4.500); se descuenta un margen para separadores.
+    """
     if char_count <= 0:
         return "0 solicitudes"
-    # Google Translate suele limitar cada petición a ~5000 caracteres; usar un margen conservador.
-    requests = max(1, (char_count + 4999) // 5000)
-    return f"≈{requests} solicitudes"
+    budget = max(1000, int(GOOGLE_MAX_CHUNK_CHARS * 0.9))
+    requests = max(1, (char_count + budget - 1) // budget)
+    return f"≈{requests} solicitudes (est.)"
 
 
 class WorkerSignals(QObject):
@@ -730,7 +797,7 @@ class EPUBViewerWindow(QMainWindow):
 
 
 class App(QMainWindow):
-    analysis_finished = Signal(object, str)
+    analysis_finished = Signal(str, str)  # ruta del archivo, texto de análisis
 
     def __init__(self):
         super().__init__()
@@ -741,6 +808,15 @@ class App(QMainWindow):
         self.epub_viewers = []
         self.current_worker = None
         self._closing = False
+        self._preview_running = False
+        self._ollama_available = False
+        # Caché y pool acotado para el análisis de archivos (idioma + caracteres)
+        self._analysis_cache = {}
+        self._analysis_pending = set()
+        self._analysis_lock = threading.Lock()
+        self._analysis_executor = ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="facil-epub-analysis"
+        )
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -824,19 +900,17 @@ class App(QMainWindow):
         self.model_label = QLabel("Modelo:")
         self.model_combo = QComboBox()
         
-        # Check if Ollama is available
-        try:
-            from .ollama_translator import check_ollama_available
-            ollama_available = check_ollama_available()
-            if ollama_available:
-                self.model_combo.addItems(["Ollama", "Google", "LibreTranslate", "Argos"])
-                self.model_combo.setToolTip("Ollama (local) recomendado para mejor calidad. Google como fallback.")
-            else:
-                self.model_combo.addItems(["Google", "LibreTranslate", "Argos"])
-                self.model_combo.setToolTip("Ollama no encontrado. Inicia con: ollama serve")
-        except Exception:
-            self.model_combo.addItems(["Google", "LibreTranslate", "Argos"])
-            self.model_combo.setToolTip("Selecciona el motor de traducción")
+        # No se sondea Ollama de forma síncrona al arrancar (bloqueaba ~4 s la
+        # ventana). El combo incluye todos los motores; al elegir Ollama se
+        # comprueba su estado en segundo plano y se muestra el resultado.
+        self.model_combo.addItems(["Ollama", "Google", "LibreTranslate", "Argos"])
+        self.model_combo.setToolTip(
+            "Motor de traducción. Ollama (local) se comprueba al seleccionarlo; "
+            "Google es la alternativa en la nube."
+        )
+        google_index = self.model_combo.findText("Google")
+        if google_index >= 0:
+            self.model_combo.setCurrentIndex(google_index)
         
         model_row.addWidget(self.model_label)
         model_row.addWidget(self.model_combo, stretch=1)
@@ -1082,10 +1156,14 @@ class App(QMainWindow):
 
         self.input_file = None
 
-    def _apply_analysis(self, item, text):
+    def _apply_analysis(self, path, text):
+        """Actualiza la fila del archivo (por ruta) con el resultado del análisis."""
         try:
-            item.setText(1, text)
-        except RuntimeError:
+            idx = self.file_paths.index(path)
+            item = self.doc_tree.topLevelItem(idx)
+            if item is not None:
+                item.setText(1, text)
+        except (ValueError, RuntimeError, AttributeError):
             pass
 
     def update_thread_status(self, data):
@@ -1308,9 +1386,8 @@ class App(QMainWindow):
         custom_dirs = [w[1].text().strip() for w in self.custom_dirs_widgets]
         custom_enabled = [w[0].isChecked() for w in self.custom_dirs_widgets]
 
-        # Cache de idiomas detectados para no repetir el proceso pesado en el worker
-        source_langs = {p: self.doc_tree.topLevelItem(i).text(1).split('|')[0].strip()
-                       for i, p in enumerate(self.file_paths)}
+        # Idioma de origen desde la caché de análisis (nunca "Pendiente de análisis...").
+        source_langs = {p: self._analysis_language_for_path(p) for p in self.file_paths}
 
         model = self.model_combo.currentText() if hasattr(self, 'model_combo') else 'Google'
 
@@ -1399,11 +1476,18 @@ class App(QMainWindow):
             self.signals.log.emit(message, "red")
             QMessageBox.warning(self, title, message)
 
+    def _shutdown_analysis_pool(self):
+        try:
+            self._analysis_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
     def closeEvent(self, event):
         """Pide confirmación y evita dejar un worker oculto al cerrar la ventana."""
         worker = getattr(self, 'current_worker', None)
         if worker is None or not worker.is_alive():
             self._closing = True
+            self._shutdown_analysis_pool()
             event.accept()
             return
 
@@ -1430,6 +1514,7 @@ class App(QMainWindow):
                 "La petición en curso no ha terminado todavía. La aplicación se cerrará y no se "
                 "guardará el archivo en curso; la salida anterior no se modifica.",
             )
+        self._shutdown_analysis_pool()
         event.accept()
 
     def sort_items(self):
@@ -1541,6 +1626,7 @@ class App(QMainWindow):
         try:
             if not isinstance(payload, dict):
                 payload = {'available': False, 'error': 'Respuesta inválida'}
+            self._ollama_available = bool(payload.get('available')) and not payload.get('error')
             error = payload.get('error')
             if error:
                 self.signals.log.emit(f"Error checking Ollama models: {error}", "red")
@@ -1634,8 +1720,15 @@ class App(QMainWindow):
             self, "Add files", os.getcwd(),
             "EPUB/PDF (*.epub *.pdf)", options=FILE_DIALOG_OPTIONS
         )
+        changed = False
         for f in fnames:
-            self.add_file_to_list(f)
+            if self.add_file_to_list(f, refresh=False):
+                changed = True
+        if changed:
+            try:
+                self.refresh_doc_tree()
+            except Exception:
+                pass
 
     def add_folder(self):
         folder = QFileDialog.getExistingDirectory(
@@ -1644,24 +1737,34 @@ class App(QMainWindow):
         )
         if not folder:
             return
+        changed = False
         for root, _, files in os.walk(folder):
             for name in files:
                 if name.lower().endswith(('.epub', '.pdf')):
-                    self.add_file_to_list(os.path.join(root, name))
+                    if self.add_file_to_list(os.path.join(root, name), refresh=False):
+                        changed = True
+        if changed:
+            try:
+                self.refresh_doc_tree()
+            except Exception:
+                pass
 
-    def add_file_to_list(self, path):
+    def add_file_to_list(self, path, refresh=True):
         # avoid duplicates
         if path in self.file_paths:
-            return
+            return False
         self.file_paths.append(path)
         # enable translate once we have at least one file
         if self.file_paths:
             self.translate_btn.setEnabled(True)
             self.preview_btn.setEnabled(True)
-        try:
-            self.refresh_doc_tree()
-        except Exception:
-            pass
+        if refresh:
+            try:
+                self.refresh_doc_tree()
+            except Exception:
+                pass
+        return True
+
     def remove_selected_files(self):
         selected = self.doc_tree.selectedItems()
         if not selected:
@@ -1687,15 +1790,56 @@ class App(QMainWindow):
         if folder:
             edit_widget.setText(folder)
 
+    @staticmethod
+    def _analysis_key(path: str):
+        try:
+            st = os.stat(path)
+            return (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _analysis_display(result: dict) -> str:
+        if result.get('lang') == 'Error':
+            return "Error en análisis"
+        chars = result.get('chars', 0)
+        return (
+            f"{result.get('lang', 'Error')} | {format_char_count(chars)}\n"
+            f"{estimate_google_request_usage(chars)}"
+        )
+
+    def _analyze_and_update(self, path: str, key) -> None:
+        """Tarea del pool: una lectura/parseo del archivo y resultado a caché."""
+        try:
+            result = analyze_document(path)
+        except Exception:
+            result = {'lang': 'Error', 'chars': 0}
+        display = self._analysis_display(result)
+        result['display'] = display
+        with self._analysis_lock:
+            if key is not None:
+                self._analysis_cache[key] = result
+                self._analysis_pending.discard(key)
+        self.analysis_finished.emit(path, display)
+
+    def _analysis_language_for_path(self, path: str) -> str:
+        key = self._analysis_key(path)
+        if key is not None:
+            with self._analysis_lock:
+                cached = self._analysis_cache.get(key)
+            if cached and cached.get('lang') not in (
+                None, '', 'Error', 'No determinado', 'Desconocido'
+            ):
+                return cached['lang']
+        return "English"
+
     def refresh_doc_tree(self):
         """Rebuild the document progress tree to match the current file order."""
         try:
             self.doc_tree.clear()
             self.doc_progress_bars = []
             self.chapter_progress_bars = {}
-            
-            # Optimizamos: No detectamos idioma aquí de forma síncrona para evitar lag en la UI
-            # En su lugar, se podría usar un QThread pequeño para llenar estos datos poco a poco
+
             for i, path in enumerate(self.file_paths):
                 item = QTreeWidgetItem(self.doc_tree)
                 item.setData(0, Qt.UserRole, path)
@@ -1705,9 +1849,23 @@ class App(QMainWindow):
                 parent_name = os.path.basename(parent_dir)
                 display_path = f"{parent_name}/\n{filename}"
                 item.setText(0, display_path)
-                item.setText(1, "Pendiente de análisis...")
-
                 item.setText(3, 'En espera')
+
+                key = self._analysis_key(path)
+                cached = None
+                submit = False
+                if key is not None:
+                    with self._analysis_lock:
+                        cached = self._analysis_cache.get(key)
+                        if cached is None and key not in self._analysis_pending:
+                            self._analysis_pending.add(key)
+                            submit = True
+                if cached is not None:
+                    item.setText(1, cached.get('display', 'Pendiente de análisis...'))
+                elif key is None:
+                    item.setText(1, "Error en análisis")
+                else:
+                    item.setText(1, "Pendiente de análisis...")
 
                 pb = QProgressBar()
                 pb.setRange(0, 100)
@@ -1715,20 +1873,13 @@ class App(QMainWindow):
                 pb.setTextVisible(True)
                 self.doc_tree.setItemWidget(item, 2, pb)
                 self.doc_progress_bars.append(pb)
-                
-                # Ejecutar análisis en hilo separado para no congelar la UI
-                def analyze_and_update(p=path, it=item):
-                    try:
-                        lang = detect_document_language(p)
-                        char_count = count_document_characters(p)
-                        est = estimate_google_request_usage(char_count)
-                        self.analysis_finished.emit(it, f"{lang} | {format_char_count(char_count)}\n{est}")
-                    except:
-                        self.analysis_finished.emit(it, "Error en análisis")
-                
-                import threading
-                threading.Thread(target=analyze_and_update, daemon=True).start()
 
+                if submit:
+                    try:
+                        self._analysis_executor.submit(self._analyze_and_update, path, key)
+                    except Exception:
+                        with self._analysis_lock:
+                            self._analysis_pending.discard(key)
         except Exception:
             pass
 
@@ -1786,7 +1937,11 @@ class App(QMainWindow):
 
     # --- Preview logic ---
     def get_preview_text(self, file_path: str) -> str:
-        """Extract a sample of ~2 pages of text from the file between 20% and 80% of its length."""
+        """Extrae una muestra (~3500 caracteres) sin parsear todo el libro.
+
+        Para EPUB elige un documento entre el 20 % y el 60 % del spine y solo
+        parsea los documentos necesarios hasta reunir la muestra.
+        """
         try:
             if file_path.lower().endswith('.pdf'):
                 pages = extract_text_from_pdf(file_path)
@@ -1796,91 +1951,59 @@ class App(QMainWindow):
                 start_min = max(0, int(total * 0.2))
                 start_max = max(start_min, int(total * 0.8) - 1)
                 start = random.randint(start_min, start_max) if start_max >= start_min else start_min
-                # take two pages (or up to available)
-                sel = []
-                sel.append(pages[start])
+                sel = [pages[start]]
                 if start + 1 < total:
                     sel.append(pages[start + 1])
-                return '\n\n'.join(sel)
+                return '\n\n'.join(p for p in sel if p.strip())
 
-            # EPUB: concatenate paragraphs across documents
             book = epub.read_epub(file_path)
-            paras = []
-            for item in book.get_items_of_type(ebooklib.ITEM_DOCUMENT):
-                try:
-                    content = item.get_content()
-                    if isinstance(content, (bytes, bytearray)):
-                        try:
-                            content = content.decode('utf-8')
-                        except Exception:
-                            # fallback decoding
-                            content = content.decode('utf-8', errors='ignore')
-                    soup = BeautifulSoup(content, 'html.parser')
-                except Exception as e:
-                    # try a best-effort fallback
-                    try:
-                        raw = item.get_content()
-                        if isinstance(raw, (bytes, bytearray)):
-                            raw = raw.decode('utf-8', errors='ignore')
-                        # strip tags crudely
-                        import re
-                        text_only = re.sub(r'<[^>]+>', '\n', raw)
-                        for line in text_only.splitlines():
-                            s = line.strip()
-                            if s:
-                                paras.append(s)
-                        continue
-                    except Exception:
-                        self.signals.log.emit(f"Warning: could not parse item in EPUB: {e}", "red")
-                        continue
-                # collect visible paragraph-like elements
-                for p in soup.find_all(['p', 'li', 'blockquote']):
-                    txt = p.get_text(strip=True)
-                    if txt:
-                        paras.append(txt)
-            if not paras:
-                # fallback: try to extract any text from the book items
-                try:
-                    all_text = []
-                    for item in book.get_items_of_type(ebooklib.ITEM_DOCUMENT):
-                        c = item.get_content()
-                        if isinstance(c, (bytes, bytearray)):
-                            try:
-                                c = c.decode('utf-8')
-                            except Exception:
-                                c = c.decode('utf-8', errors='ignore')
-                        import re
-                        text_only = re.sub(r'<[^>]+>', '\n', c)
-                        for line in text_only.splitlines():
-                            s = line.strip()
-                            if s:
-                                all_text.append(s)
-                    paras = all_text
-                except Exception as e:
-                    self.signals.log.emit(f"Preview EPUB fallback failed: {e}", "red")
-                    return ''
-            if not paras:
+            items = [
+                it for it in book.get_items_of_type(ebooklib.ITEM_DOCUMENT)
+                if not isinstance(it, epub.EpubNav)
+            ]
+            if not items:
                 return ''
-            total = len(paras)
-            start_min = max(0, int(total * 0.2))
-            start_max = max(start_min, int(total * 0.8) - 1)
-            start = random.randint(start_min, start_max) if start_max >= start_min else start_min
-            # accumulate paragraphs until approx char limit
+            n = len(items)
+            lo = max(0, int(n * 0.2))
+            hi = max(lo, int(n * 0.6))
+            start = random.randint(lo, hi) if hi >= lo else 0
+            limit = 3500
             sel = []
             chars = 0
-            limit = 3500  # approx two pages
-            idx = start
-            while idx < total and chars < limit:
-                sel.append(paras[idx])
-                chars += len(paras[idx])
-                idx += 1
+            for offset in range(n):
+                item = items[(start + offset) % n]
+                try:
+                    content = item.get_content()
+                    if content is None:
+                        continue
+                    if isinstance(content, (bytes, bytearray)):
+                        content = content.decode('utf-8', errors='ignore')
+                    soup = BeautifulSoup(content, 'html.parser')
+                except Exception:
+                    continue
+                doc_paras = [
+                    p.get_text(strip=True)
+                    for p in soup.find_all(['p', 'li', 'blockquote'])
+                    if p.get_text(strip=True)
+                ]
+                if not doc_paras:
+                    doc_paras = [ln.strip() for ln in soup.get_text('\n').splitlines() if ln.strip()]
+                for txt in doc_paras:
+                    sel.append(txt)
+                    chars += len(txt)
+                    if chars >= limit:
+                        break
+                if chars >= limit:
+                    break
             return '\n\n'.join(sel)
         except Exception as e:
             self.signals.log.emit(f"Preview extraction error: {e}", "red")
             return ''
 
     def start_preview(self):
-        # choose file: selected item if any, else first in list
+        """Previsualiza sin bloquear el hilo GUI (extracción, idioma y traducción en un hilo)."""
+        if getattr(self, '_preview_running', False):
+            return
         sel = self.doc_tree.selectedItems()
         if sel:
             file_path = sel[0].data(0, Qt.UserRole)
@@ -1890,34 +2013,73 @@ class App(QMainWindow):
             QMessageBox.warning(self, "Aviso", "No hay archivos para previsualizar")
             return
 
-        preview_text = self.get_preview_text(file_path)
-        if not preview_text:
-            QMessageBox.warning(self, "Aviso", "No se pudo extraer texto de muestra del archivo seleccionado")
-            return
-
-        # Detect source language
-        source_language = detect_document_language(file_path)
-
-        # gather models from combo (dynamic list)
         models = [self.model_combo.itemText(i) for i in range(self.model_combo.count())]
+        # No incluir Ollama en la previsualización si no sabemos que esté disponible:
+        # evita una espera de hasta 5 s por el chequeo de conexión fallido.
+        if "Ollama" in models and not getattr(self, '_ollama_available', False):
+            models.remove("Ollama")
+        self._preview_running = True
+        try:
+            self.preview_btn.setEnabled(False)
+        except Exception:
+            pass
+        self.signals.log.emit(
+            f"Preparando previsualización de {os.path.basename(file_path)}...", "blue"
+        )
 
-        # run translations in a background thread
         def worker():
-            results = {}
-            for model in models:
-                try:
-                    # translate a single chunk using translate_text_to_spanish
-                    translated = translate_text_to_spanish([preview_text], logger=lambda m: self.signals.log.emit(m, 'black'), model=model, source_language=source_language)
-                    results[model] = translated[0] if translated else ''
-                except Exception as e:
-                    results[model] = f"Error: {e}"
-            payload = {'original': preview_text, 'translations': results, 'file': file_path}
-            self.signals.preview.emit(payload)
+            payload = None
+            try:
+                preview_text = self.get_preview_text(file_path)
+                if not preview_text:
+                    self.signals.log.emit(
+                        "Previsualización: no se pudo extraer texto de muestra.", "red"
+                    )
+                    return
+                source_language = self._analysis_language_for_path(file_path)
+                if source_language == "English":
+                    try:
+                        mapped = _map_language_code(_detect_language_code(preview_text))
+                        if mapped not in ("Error", "No determinado"):
+                            source_language = mapped
+                    except Exception:
+                        pass
+                results = {}
+                for model in models:
+                    try:
+                        translated = translate_text_to_spanish(
+                            [preview_text],
+                            logger=lambda m: self.signals.log.emit(m, 'black'),
+                            model=model,
+                            source_language=source_language,
+                        )
+                        results[model] = translated[0] if translated else ''
+                    except Exception as e:
+                        results[model] = f"Error: {e}"
+                payload = {'original': preview_text, 'translations': results, 'file': file_path}
+            except Exception as e:
+                self.signals.log.emit(f"Preview error: {e}", "red")
+            finally:
+                if payload is not None:
+                    self.signals.preview.emit(payload)
+                else:
+                    self.signals.preview.emit({
+                        'original': '', 'translations': {}, 'file': file_path,
+                        'error': 'No se pudo extraer texto de muestra del archivo seleccionado',
+                    })
 
         threading.Thread(target=worker, daemon=True).start()
 
     def show_preview_dialog(self, payload):
         # payload: {'original': str, 'translations': {model: text}, 'file': path}
+        self._preview_running = False
+        try:
+            self.preview_btn.setEnabled(bool(self.file_paths))
+        except Exception:
+            pass
+        if payload.get('error'):
+            QMessageBox.warning(self, "Aviso", payload.get('error', 'No se pudo previsualizar'))
+            return
         from PySide6.QtWidgets import QDialog, QScrollArea
 
         dlg = QDialog(self)
@@ -1981,9 +2143,10 @@ class App(QMainWindow):
             # Extraer contenido y metadatos en un thread separado para no bloquear UI
             def load_epub():
                 try:
-                    # Extraer contenido y metadatos
-                    book_title, chapters = extract_epub_content(file_path)
-                    metadata = get_epub_metadata(file_path)
+                    # Leer el EPUB una sola vez para contenido y metadatos
+                    book = epub.read_epub(file_path)
+                    book_title, chapters = extract_epub_content(file_path, book=book)
+                    metadata = get_epub_metadata(file_path, book=book)
                     
                     if not chapters:
                         self.signals.log.emit(f"⚠️ No se encontraron capítulos en el EPUB", "orange")

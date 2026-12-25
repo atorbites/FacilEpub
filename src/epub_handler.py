@@ -6,6 +6,7 @@ import os
 import uuid
 import warnings
 import zipfile
+import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -34,6 +35,49 @@ except ImportError:
         STATUS_PARTIAL,
         status_from_stats,
     )
+
+
+_EPUB_WRITE_LOCK = threading.Lock()
+_IMAGE_ZIP_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp')
+
+
+class _StoreImagesZipFile(zipfile.ZipFile):
+    """ZipFile que guarda las imágenes sin recomprimir (ZIP_STORED)."""
+
+    def writestr(self, zinfo_or_arcname, data, compress_type=None, compresslevel=None):
+        name = (
+            zinfo_or_arcname.filename
+            if isinstance(zinfo_or_arcname, zipfile.ZipInfo)
+            else str(zinfo_or_arcname)
+        )
+        if compress_type is None and name.lower().endswith(_IMAGE_ZIP_EXTENSIONS):
+            compress_type = zipfile.ZIP_STORED
+        if compresslevel is not None:
+            return super().writestr(
+                zinfo_or_arcname, data,
+                compress_type=compress_type, compresslevel=compresslevel,
+            )
+        return super().writestr(zinfo_or_arcname, data, compress_type=compress_type)
+
+
+class _ZipfileModuleProxy:
+    """Proxy de zipfile para que ebooklib escriba con _StoreImagesZipFile."""
+
+    ZipFile = _StoreImagesZipFile
+
+    def __getattr__(self, name):
+        return getattr(zipfile, name)
+
+
+def _ebooklib_write_epub(tmp_path, book) -> None:
+    """Escribe con ebooklib sin recomprimir imágenes (antes ~0,6 s/libro)."""
+    with _EPUB_WRITE_LOCK:
+        original_zipfile = epub.zipfile
+        epub.zipfile = _ZipfileModuleProxy()
+        try:
+            epub.write_epub(str(tmp_path), book, {"version": "3.0"})
+        finally:
+            epub.zipfile = original_zipfile
 
 
 def _local_name(tag: str) -> str:
@@ -226,7 +270,7 @@ def _write_epub_atomically(output_path: str, book) -> None:
     )
     try:
         try:
-            epub.write_epub(str(tmp_path), book, {"version": "3.0"})
+            _ebooklib_write_epub(tmp_path, book)
         except Exception as exc:
             raise IOError(f"No se pudo escribir el EPUB temporal: {exc}") from exc
         if not tmp_path.is_file() or tmp_path.stat().st_size <= 0:
@@ -283,9 +327,7 @@ def translate_epub(
         all_doc_items = list(book.get_items_of_type(ebooklib.ITEM_DOCUMENT))
         logger(f"Found {len(all_doc_items)} content documents in EPUB.")
 
-        # Build TOC-based chapter list (preserve epub's own index order). We'll map each toc entry
-        # to the corresponding document item and skip entries that contain no text (e.g., image-only).
-        # ebooklib versions differ: some expose `get_toc()` while others have a `toc` attribute.
+        # TOC -> (título, href) en orden; tolerante a versiones de ebooklib.
         try:
             if hasattr(book, 'get_toc') and callable(getattr(book, 'get_toc')):
                 toc = book.get_toc()
@@ -294,7 +336,6 @@ def translate_epub(
         except Exception:
             toc = []
 
-        # flatten toc entries to (title, href) pairs
         def _flatten_toc(entries, out):
             for e in entries:
                 try:
@@ -321,127 +362,100 @@ def translate_epub(
         except Exception:
             flat = []
 
-        # Resolve href -> item and filter out entries without textual content
-        chapters = []  # list of (title, item)
+        # Fase 1 (una sola pasada de BeautifulSoup por documento): recopilar los
+        # nodos traducibles y decidir qué documentos tienen texto. Antes se
+        # parseaba cada capítulo hasta 4 veces (TOC, no-TOC, conteo y colección).
+        text_tags = ['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote']
+        parsed_docs = {}   # item_key -> (item, soup, [(tag, texto), ...])
+        items_by_href = {}
+        for item in all_doc_items:
+            item_key = getattr(item, 'file_name', None) or getattr(item, 'id', None)
+            if not item_key:
+                continue
+            is_nav = isinstance(item, epub.EpubNav) or 'nav' in (
+                getattr(item, 'properties', None) or []
+            )
+            soup = None
+            nodes = []
+            try:
+                raw = item.get_content()
+                if isinstance(raw, (bytes, bytearray)):
+                    raw = raw.decode('utf-8', errors='ignore')
+                soup = BeautifulSoup(raw, 'html.parser')
+                if not is_nav:
+                    for t in soup.find_all(text_tags):
+                        if t.parent and t.parent.name in ['style', 'script', '[document]', 'head', 'title']:
+                            continue
+                        txt = t.get_text(strip=True)
+                        if txt:
+                            nodes.append((t, txt))
+            except Exception:
+                soup = None
+                nodes = []
+            parsed_docs[item_key] = (item, soup, nodes)
+            items_by_href.setdefault(item_key, item)
+            if getattr(item, 'id', None):
+                items_by_href.setdefault(item.id, item)
+
+        # Resolver TOC -> items y construir la lista de capítulos (conservando el
+        # orden del TOC y omitiendo entradas sin texto o documentos de navegación).
+        chapters = []        # [(title, item)]
+        chapter_soups = {}
+        chapter_nodes = {}   # ch_idx -> [(tag, texto), ...]
+        processed_keys = set()
         for title, href in flat:
             if not href:
                 continue
             fname = href.split('#')[0]
+            item = None
             try:
                 item = book.get_item_with_href(fname)
             except Exception:
                 item = None
             if item is None:
-                # fallback: try to find by file_name attribute
-                for it in book.get_items_of_type(ebooklib.ITEM_DOCUMENT):
-                    if getattr(it, 'file_name', '') == fname or getattr(it, 'id', '') == fname:
-                        item = it
-                        break
+                item = items_by_href.get(fname)
             if item is None:
                 continue
-            # check if item has visible text
-            try:
-                content = item.get_content()
-                if isinstance(content, (bytes, bytearray)):
-                    content = content.decode('utf-8', errors='ignore')
-                soup = BeautifulSoup(content, 'html.parser')
-                # find any paragraph-like text
-                found = False
-                for p in soup.find_all(['p', 'h1', 'h2', 'h3', 'li', 'blockquote']):
-                    if p.get_text(strip=True):
-                        found = True
-                        break
-                if not found:
-                    continue
-                chapters.append((title if title else fname, item))
-            except Exception:
+            item_key = getattr(item, 'file_name', None) or getattr(item, 'id', None)
+            if not item_key or item_key in processed_keys:
                 continue
+            parsed = parsed_docs.get(item_key)
+            if parsed is None or not parsed[2]:
+                continue
+            processed_keys.add(item_key)
+            ch_idx = len(chapters)
+            chapters.append((title if title else fname, item))
+            chapter_soups[ch_idx] = parsed[1]
+            chapter_nodes[ch_idx] = parsed[2]
 
         logger(f"Found {len(chapters)} textual chapters in TOC to translate.")
-        for i, (title, item) in enumerate(chapters):
-            file_name = getattr(item, 'file_name', getattr(item, 'id', 'unknown'))
 
-        # Also include chapters NOT in TOC but with valid textual content
-        # (some EPUBs have content sections that aren't referenced in TOC)
-        # Use file_name/id as key instead of id() for better reliability
-        processed_item_keys = set()
-        for _, item in chapters:
-            item_key = getattr(item, 'file_name', None) or getattr(item, 'id', None)
-            if item_key:
-                processed_item_keys.add(item_key)
-        
-        all_doc_items = list(book.get_items_of_type(ebooklib.ITEM_DOCUMENT))
-        
+        # Incluir documentos con texto que no estén en el TOC (p. ej. páginas de
+        # continuación de un capítulo).
         non_toc_count = 0
         for item in all_doc_items:
             item_key = getattr(item, 'file_name', None) or getattr(item, 'id', None)
-            file_name = getattr(item, 'file_name', getattr(item, 'id', 'unknown'))
-            
-            if item_key and item_key in processed_item_keys:
-                continue  # already added from TOC
-            
-            try:
-                content = item.get_content()
-                if isinstance(content, (bytes, bytearray)):
-                    content = content.decode('utf-8', errors='ignore')
-                soup = BeautifulSoup(content, 'html.parser')
-                # find any paragraph-like text
-                found = False
-                p_count = 0
-                for p in soup.find_all(['p', 'h1', 'h2', 'h3', 'li', 'blockquote']):
-                    p_count += 1
-                    if p.get_text(strip=True):
-                        found = True
-                        break
-                
-                if found:
-                    chapters.append((f"[No TOC] {file_name}", item))
-                    if item_key:
-                        processed_item_keys.add(item_key)
-                    non_toc_count += 1
-            except Exception as e:
+            if not item_key or item_key in processed_keys:
                 continue
-        
-        logger(f"Total chapters to translate (including non-TOC content): {len(chapters)}")
+            parsed = parsed_docs.get(item_key)
+            if parsed is None or not parsed[2]:
+                continue
+            processed_keys.add(item_key)
+            ch_idx = len(chapters)
+            file_name = getattr(item, 'file_name', getattr(item, 'id', 'unknown'))
+            chapters.append((f"[No TOC] {file_name}", item))
+            chapter_soups[ch_idx] = parsed[1]
+            chapter_nodes[ch_idx] = parsed[2]
+            non_toc_count += 1
 
-        # Pre-calculate total nodes across all chapters for global progress tracking
-        total_nodes_all_chapters = 0
-        chapter_node_counts = []  # store node count per chapter
-        for ch_idx_calc, (_, ch_item) in enumerate(chapters):
-            try:
-                raw = ch_item.get_content()
-                if isinstance(raw, (bytes, bytearray)):
-                    raw = ch_item.get_content().decode('utf-8', errors='ignore')
-                soup = BeautifulSoup(raw, 'html.parser')
-                tags = soup.find_all(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote'])
-                node_count = 0
-                for t in tags:
-                    if t.parent and t.parent.name in ['style', 'script', '[document]', 'head', 'title']:
-                        continue
-                    txt = t.get_text(strip=True)
-                    if txt:
-                        node_count += 1
-                chapter_node_counts.append(node_count)
-                total_nodes_all_chapters += node_count
-            except Exception as e:
-                logger(f"Warning: Error precalculating chapter {ch_idx_calc}: {e}")
-                chapter_node_counts.append(0)
-        
+        logger(f"Total chapters to translate (including non-TOC content): {len(chapters)}")
+        total_nodes_all_chapters = sum(len(chapter_nodes.get(i, [])) for i in range(len(chapters)))
         logger(f"Total text sections to translate: {total_nodes_all_chapters}")
 
-        # Fase 1: Recolección masiva de nodos de todos los capítulos
-        all_translatable_data = [] # List of (chapter_idx, tag_obj, text)
-        chapter_soups = {} # Cache of soups to apply changes later
-        
-        for ch_idx, (_, ch_item) in enumerate(chapters):
-            raw = ch_item.get_content().decode('utf-8', errors='ignore')
-            soup = BeautifulSoup(raw, 'html.parser')
-            chapter_soups[ch_idx] = soup
-            tags = soup.find_all(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote'])
-            for t in tags:
-                if t.parent and t.parent.name in ['style', 'script', '[document]', 'head', 'title']: continue
-                txt = t.get_text(strip=True)
-                if txt: all_translatable_data.append((ch_idx, t, txt))
+        all_translatable_data = []  # List of (chapter_idx, tag_obj, text)
+        for ch_idx in range(len(chapters)):
+            for tag, txt in chapter_nodes.get(ch_idx, []):
+                all_translatable_data.append((ch_idx, tag, txt))
 
         # Fase 2: Traducción paralela continua de TODO el libro
         all_texts = [d[2] for d in all_translatable_data]

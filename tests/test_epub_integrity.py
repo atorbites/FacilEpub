@@ -1,4 +1,5 @@
 """Pruebas de integridad del EPUB: escritura atómica, validación y estados (Ola 1)."""
+import base64
 import os
 import shutil
 import tempfile
@@ -37,7 +38,7 @@ def _fake_translate(texts, stats=None, **kwargs):
     return [f"TRADUCIDO {t}" for t in texts]
 
 
-def _make_epub_with_ncx(path: Path, ncx_uid: str = "ncx") -> None:
+def _make_epub_with_ncx(path: Path, ncx_uid: str = "ncx", with_image: bool = False) -> None:
     book = epub.EpubBook()
     book.set_identifier("facilepub-ola1")
     book.set_title("Libro de prueba")
@@ -51,6 +52,15 @@ def _make_epub_with_ncx(path: Path, ncx_uid: str = "ncx") -> None:
     )
     book.add_item(chapter)
     book.toc = (epub.Link("chap_01.xhtml", "Capitulo 1", "chap1"),)
+    if with_image:
+        img = epub.EpubImage()
+        img.id = "img1"
+        img.file_name = "image/test.png"
+        img.media_type = "image/png"
+        img.content = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+        )
+        book.add_item(img)
     book.add_item(epub.EpubNcx(uid=ncx_uid))
     book.add_item(epub.EpubNav())
     book.spine = ["nav", chapter]
@@ -172,6 +182,25 @@ class EpubIntegrityTests(unittest.TestCase):
             opf_name = [n for n in names if n.endswith(".opf")][0]
             opf = zf.read(opf_name).decode("utf-8")
             self.assertIn('toc="toc.ncx"', opf)
+
+    def test_images_are_stored_without_recompressing(self):
+        src = self.tmp / "entrada.epub"
+        out = self.tmp / "salida.epub"
+        _make_epub_with_ncx(src, with_image=True)
+
+        with mock.patch.object(
+            epub_handler, "translate_text_to_spanish", side_effect=_fake_translate
+        ):
+            outcome = translate_epub(str(src), str(out), logger=lambda m: None)
+
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
+        validate_epub_file(out)
+        with zipfile.ZipFile(out) as zf:
+            infos = {i.filename: i for i in zf.infolist()}
+            img_info = next(i for n, i in infos.items() if n.endswith("test.png"))
+            self.assertEqual(img_info.compress_type, zipfile.ZIP_STORED)
+            xhtml_info = next(i for n, i in infos.items() if n.endswith("chap_01.xhtml"))
+            self.assertEqual(xhtml_info.compress_type, zipfile.ZIP_DEFLATED)
 
     def test_atomic_write_failure_preserves_previous_output(self):
         src = self.tmp / "entrada.epub"

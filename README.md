@@ -77,6 +77,8 @@ pip install -r requirements.txt
 - Rápido, sin configuración
 - Usa el endpoint JSON público de Google (`translate_a/single`), no requiere API key
 - Límite aproximado: 5 peticiones/segundo y ~200k/día **por IP**
+- Las peticiones se agrupan por lotes de hasta ~4.500 caracteres (varios párrafos por petición)
+- Cortacircuitos: si Google encadena errores `429`/5xx, la traducción se detiene con un aviso claro en lugar de reintentar párrafo a párrafo
 - Si Google responde `429`/captcha (`google.com/sorry`), el bloqueo es de la IP
   (no de tu cuenta): espera unos minutos, baja el delay, o usa Ollama/LibreTranslate
 
@@ -122,6 +124,18 @@ Códigos de salida del CLI:
 - **Cierre limpio**: si cierras la ventana con una traducción en curso se pide confirmación y se cancela; la aplicación no queda trabajando en segundo plano.
 - **EPUB3 sin NCX**: se añade un NCX a la salida para que el EPUB generado sea válido y se pueda releer.
 - **Sin éxito falso**: la interfaz y el CLI solo anuncian éxito si el archivo de salida existe y pasó la validación.
+
+---
+
+## ⚡ Rendimiento
+
+- **Google por lotes**: varios párrafos viajan en una sola petición (hasta ~4.500 caracteres con separador); la caché evita reenviar textos ya traducidos.
+- **Cortacircuitos de Google**: ante errores `429`/5xx repetidos se aborta con un mensaje claro y se recuerda el bloqueo unos minutos, en vez de esperar por cada párrafo.
+- **Análisis con caché**: idioma y número de caracteres se calculan en una sola lectura por archivo, en un pool de 2 hilos, y no se repiten al reordenar o refrescar la lista.
+- **Arranque sin esperas**: la ventana aparece sin sondear Ollama de forma síncrona; la comprobación de Ollama es bajo demanda y en segundo plano.
+- **Previsualización en segundo plano** (la extracción y la detección de idioma ya no bloquean la ventana) y **visor con una sola lectura** del EPUB.
+- **Escritura más rápida**: una sola pasada de parseo por el EPUB y las imágenes se guardan sin recomprimir (el archivo de salida pesa ~5 % más, pero se escribe mucho más rápido).
+- **Caché y contador con volcado diferido**: menos escrituras a disco; la caché usa LRU real y conserva lo más usado.
 
 ---
 

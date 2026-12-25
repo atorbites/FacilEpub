@@ -9,16 +9,20 @@ from typing import List, Tuple
 import re
 
 
-def extract_epub_content(file_path: str) -> Tuple[str, List[Tuple[str, str]]]:
+def extract_epub_content(file_path: str, book=None) -> Tuple[str, List[Tuple[str, str]]]:
     """
     Extrae el contenido completo del EPUB de forma estructurada.
     
     Retorna:
         - Título del libro
         - Lista de tuplas (título_capítulo, contenido_html_limpio)
+
+    Si se pasa ``book`` (un EpubBook ya leído) se reutiliza en lugar de volver
+    a leer el archivo.
     """
     try:
-        book = epub.read_epub(file_path)
+        if book is None:
+            book = epub.read_epub(file_path)
         
         # Obtener título del libro
         book_title = book.get_metadata('DC', 'title')
@@ -171,12 +175,15 @@ def extract_item_content(item, title=None) -> str:
         return None
 
 
-def get_epub_metadata(file_path: str) -> dict:
+def get_epub_metadata(file_path: str, book=None) -> dict:
     """
     Obtiene metadatos del EPUB (título, autor, descripción, etc.)
+
+    Si se pasa ``book`` ya leído, no se vuelve a abrir el archivo.
     """
     try:
-        book = epub.read_epub(file_path)
+        if book is None:
+            book = epub.read_epub(file_path)
         
         metadata = {
             'title': 'Unknown',

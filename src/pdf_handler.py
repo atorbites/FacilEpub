@@ -1,4 +1,3 @@
-import fitz  # PyMuPDF
 from typing import List
 
 def extract_text_from_pdf(file_path: str) -> List[str]:
@@ -13,6 +12,9 @@ def extract_text_from_pdf(file_path: str) -> List[str]:
     """
     texts = []
     try:
+        # Import perezoso: PyMuPDF tarda ~45 ms en importarse y solo se necesita
+        # cuando de verdad se procesa un PDF (mejora el arranque de la GUI).
+        import fitz  # PyMuPDF
         with fitz.open(file_path) as doc:
             for page in doc:
                 texts.append(page.get_text())
