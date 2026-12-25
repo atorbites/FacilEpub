@@ -8,6 +8,13 @@ import warnings
 from .translator import translate_text_to_spanish
 from .pdf_handler import extract_text_from_pdf
 from .epub_handler import translate_epub, create_epub_from_texts
+from .results import (
+    TranslationStats,
+    STATUS_PARTIAL,
+    STATUS_CANCELLED,
+    STATUS_FAILED,
+    status_from_stats,
+)
 
 # Import language detection from GUI module
 try:
@@ -40,6 +47,16 @@ except Exception:
     from .gui import App
     IS_PYSIDE = False
 
+
+def _configure_stdout():
+    """Evita UnicodeEncodeError con rutas CJK cuando la salida está redirigida."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def launch_gui():
     """
     Launch the GUI application.
@@ -57,9 +74,14 @@ def launch_gui():
         app = App()
         app.mainloop()
 
-def main_cli():
+def main_cli() -> int:
     """
     Main function to run the translation CLI.
+
+    Códigos de salida:
+        0 = traducción completa y archivo de salida verificado
+        1 = error (no se guardó ninguna salida nueva)
+        2 = traducción parcial (salida guardada con advertencias) o uso incorrecto
     """
     parser = argparse.ArgumentParser(
         description="Translate EPUB or PDF files to Spanish.",
@@ -87,19 +109,19 @@ How to run:
     # If --gui flag is set, launch GUI
     if args.gui:
         launch_gui()
-        return
+        return 0
     
     # If no input file, show error
     if not args.input_file:
         print("Error: Please provide an input file or use --gui to launch the GUI.")
         parser.print_help()
-        return
+        return 2
     
     input_path = Path(args.input_file)
     
     if not input_path.is_file():
         print(f"Error: The file '{input_path}' does not exist.")
-        return
+        return 1
 
     print("-" * 50)
     print(f"Starting translation for: {input_path.name}")
@@ -121,9 +143,28 @@ How to run:
         source_language = "English"
         print("Could not detect language, assuming English")
 
+    partial = False
     if file_extension == '.epub':
-        translate_epub(str(input_path), str(output_path), source_language=source_language)
-        
+        outcome = translate_epub(
+            str(input_path), str(output_path), logger=print,
+            source_language=source_language,
+        )
+        if outcome.status == STATUS_CANCELLED:
+            print("Error: la traducción se canceló; no se guardó ningún archivo.")
+            return 1
+        if outcome.status == STATUS_FAILED:
+            print(f"Error: {outcome.error or 'no se pudo traducir el EPUB.'}")
+            return 1
+        if not output_path.is_file():
+            print(f"Error: no se encontró el archivo de salida '{output_path}'.")
+            return 1
+        partial = outcome.status == STATUS_PARTIAL
+        if partial:
+            print(
+                f"Advertencia: traducción parcial ({outcome.failed} de {outcome.total} "
+                "segmentos sin traducir)."
+            )
+
     elif file_extension == '.pdf':
         # 1. Extract text from PDF
         print("Step 1/3: Extracting text from PDF...")
@@ -131,35 +172,59 @@ How to run:
         
         if not pdf_pages_text:
             print("Could not extract any text from the PDF.")
-            return
+            return 1
         
         print(f"Successfully extracted text from {len(pdf_pages_text)} pages.")
             
         # 2. Translate the text
         print("\nStep 2/3: Translating extracted text...")
-        translated_pages = translate_text_to_spanish(pdf_pages_text, source_language=source_language)
-        
+        stats = TranslationStats(total=len(pdf_pages_text))
+        translated_pages = translate_text_to_spanish(
+            pdf_pages_text, logger=print, source_language=source_language, stats=stats
+        )
+        trans_status = status_from_stats(stats, cancelled=False)
+        if trans_status == STATUS_FAILED:
+            detail = stats.error or (
+                f"la traducción falló ({stats.failed} de {stats.total} segmentos sin traducir)."
+            )
+            print(f"Error: {detail}")
+            return 1
         if not translated_pages:
             print("Translation failed.")
-            return
+            return 1
+        partial = trans_status == STATUS_PARTIAL
+        if partial:
+            print(
+                f"Advertencia: traducción parcial ({stats.failed} de {stats.total} "
+                "segmentos sin traducir)."
+            )
 
         # 3. Create a new EPUB with the translated text
         print("\nStep 3/3: Creating translated EPUB file...")
         book_title = input_path.stem
-        create_epub_from_texts(translated_pages, book_title, str(output_path))
+        outcome = create_epub_from_texts(
+            translated_pages, book_title, str(output_path), logger=print
+        )
+        if outcome.status == STATUS_FAILED or not output_path.is_file():
+            print(f"Error: {outcome.error or 'no se pudo crear el EPUB de salida.'}")
+            return 1
 
     else:
         print(f"Error: Unsupported file type '{file_extension}'. Please provide an EPUB or PDF file.")
-        return
+        return 1
 
     end_time = time.time()
     total_time = end_time - start_time
 
     print("-" * 50)
-    print("Translation process completed successfully!")
+    if partial:
+        print("Translation finished with warnings (partial translation).")
+    else:
+        print("Translation process completed successfully!")
     print(f"Translated file saved at: {output_path}")
     print(f"Total time taken: {total_time:.2f} seconds")
     print("-" * 50)
+    return 2 if partial else 0
 
 def main():
     """
@@ -168,7 +233,8 @@ def main():
     otherwise it will run the CLI.
     """
     if len(sys.argv) > 1:
-        main_cli()
+        _configure_stdout()
+        sys.exit(main_cli())
     else:
         launch_gui()
 

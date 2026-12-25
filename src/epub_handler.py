@@ -2,11 +2,231 @@ import ebooklib
 from ebooklib import epub
 from bs4 import BeautifulSoup
 from typing import List, Callable, Optional
+import os
+import uuid
+import warnings
+import zipfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
 
 try:
     from .translator import translate_text_to_spanish
 except ImportError:
     from translator import translate_text_to_spanish
+
+try:
+    from .results import (
+        TranslationStats,
+        TranslationOutcome,
+        STATUS_CANCELLED,
+        STATUS_DONE,
+        STATUS_FAILED,
+        STATUS_PARTIAL,
+        status_from_stats,
+    )
+except ImportError:
+    from results import (
+        TranslationStats,
+        TranslationOutcome,
+        STATUS_CANCELLED,
+        STATUS_DONE,
+        STATUS_FAILED,
+        STATUS_PARTIAL,
+        status_from_stats,
+    )
+
+
+def _local_name(tag: str) -> str:
+    """Devuelve el nombre local de una etiqueta XML (sin namespace)."""
+    return tag.rsplit("}", 1)[-1]
+
+
+def validate_epub_file(path) -> None:
+    """Valida que ``path`` sea un EPUB estructuralmente válido y releíble.
+
+    Comprueba el ZIP, el contenedor, el manifiesto y el spine (incluido que
+    ``spine@toc`` apunte a un ítem real, el fallo típico de EPUB3 sin NCX), y
+    que ebooklib pueda releer el archivo. Lanza ``ValueError`` si algo falla.
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"El archivo de salida no existe: {p}")
+    if p.stat().st_size <= 0:
+        raise ValueError(f"El archivo de salida está vacío: {p}")
+
+    try:
+        with zipfile.ZipFile(p, "r") as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                raise ValueError(f"El EPUB contiene una entrada ZIP corrupta: {bad}")
+            names = set(zf.namelist())
+            if "META-INF/container.xml" not in names:
+                raise ValueError("El EPUB no contiene META-INF/container.xml")
+
+            container_root = ET.fromstring(zf.read("META-INF/container.xml"))
+            rootfile = next(
+                (e for e in container_root.iter() if _local_name(e.tag) == "rootfile"),
+                None,
+            )
+            if rootfile is None:
+                raise ValueError("El contenedor del EPUB no declara ningún rootfile")
+            opf_path = rootfile.attrib.get("full-path")
+            if not opf_path or opf_path not in names:
+                raise ValueError(f"El OPF del EPUB no existe en el ZIP: {opf_path!r}")
+
+            opf_root = ET.fromstring(zf.read(opf_path))
+            manifest = next(
+                (e for e in opf_root.iter() if _local_name(e.tag) == "manifest"), None
+            )
+            spine = next(
+                (e for e in opf_root.iter() if _local_name(e.tag) == "spine"), None
+            )
+            if manifest is None or spine is None:
+                raise ValueError("El OPF no contiene manifest o spine")
+
+            manifest_ids = {
+                item.attrib.get("id")
+                for item in manifest
+                if _local_name(item.tag) == "item" and item.attrib.get("id")
+            }
+            if not manifest_ids:
+                raise ValueError("El manifiesto del EPUB está vacío")
+            idrefs = [
+                item.attrib.get("idref")
+                for item in spine
+                if _local_name(item.tag) == "itemref"
+            ]
+            if not idrefs:
+                raise ValueError("El spine del EPUB está vacío")
+            missing = [idref for idref in idrefs if idref not in manifest_ids]
+            if missing:
+                raise ValueError(
+                    "El spine referencia ítems inexistentes en el manifiesto: "
+                    + ", ".join(str(m) for m in missing)
+                )
+            toc_id = spine.attrib.get("toc")
+            if toc_id and toc_id not in manifest_ids:
+                raise ValueError(
+                    f"spine@toc apunta a un ítem inexistente en el manifiesto: {toc_id!r}"
+                )
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"El EPUB no es un ZIP válido: {exc}") from exc
+    except ET.ParseError as exc:
+        raise ValueError(f"El EPUB contiene XML inválido: {exc}") from exc
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            epub.read_epub(str(p))
+    except Exception as exc:
+        raise ValueError(f"El EPUB generado no se puede releer con ebooklib: {exc}") from exc
+
+
+def _has_ncx_item(book) -> bool:
+    """Indica si el libro ya tiene un NCX (aunque ebooklib lo lea como EpubItem)."""
+    for item in book.get_items():
+        file_name = (getattr(item, 'file_name', '') or '').lower()
+        media_type = (getattr(item, 'media_type', '') or '').lower()
+        if (
+            isinstance(item, epub.EpubNcx)
+            or file_name.endswith('.ncx')
+            or media_type == 'application/x-dtbncx+xml'
+        ):
+            return True
+    return False
+
+
+def _ensure_toc_uids(entries) -> None:
+    """Asigna un ``uid`` a las entradas del TOC que no lo tengan.
+
+    Al leer un EPUB3 con navegación ``nav.xhtml`` (sin NCX), ebooklib crea
+    enlaces con ``uid=None``; al generar un NCX, ``_get_ncx`` usa ese uid como
+    atributo ``id`` del ``navPoint`` y falla con ``TypeError``. Asignar uids
+    únicos y válidos antes de escribir evita ese fallo.
+    """
+    used = set()
+
+    def _link_and_children(entry):
+        if isinstance(entry, tuple) and len(entry) >= 2:
+            return entry[0], entry[1]
+        return entry, None
+
+    def _collect(items):
+        for entry in items or []:
+            link, children = _link_and_children(entry)
+            uid = getattr(link, 'uid', None)
+            if uid:
+                used.add(uid)
+            if children:
+                _collect(children)
+
+    def _fill(items):
+        for entry in items or []:
+            link, children = _link_and_children(entry)
+            if not getattr(link, 'uid', None):
+                index = 1
+                while f"nav-{index}" in used:
+                    index += 1
+                try:
+                    link.uid = f"nav-{index}"
+                    used.add(link.uid)
+                except Exception:
+                    pass
+            if children:
+                _fill(children)
+
+    _collect(entries)
+    _fill(entries)
+
+
+def _ensure_ncx(book) -> bool:
+    """Añade un NCX si el libro no tiene ninguno (evita el spine@toc colgante).
+
+    ebooklib 0.17.1 escribe siempre ``spine toc="ncx"``; si el EPUB de entrada
+    es EPUB3 sin NCX, la salida queda con una referencia rota. Devuelve True si
+    se añadió un NCX.
+    """
+    toc = getattr(book, 'toc', None) or []
+    _ensure_toc_uids(toc)
+    if _has_ncx_item(book):
+        return False
+    book.add_item(epub.EpubNcx())
+    return True
+
+
+def _write_epub_atomically(output_path: str, book) -> None:
+    """Escribe el EPUB en un temporal, lo valida y reemplaza el destino.
+
+    Si la escritura o la validación fallan, el archivo de destino existente
+    queda intacto y el temporal se elimina. No confía en ``epub.write_epub``:
+    ebooklib 0.17.1 atrapa y descarta ``IOError``.
+    """
+    target = Path(output_path)
+    tmp_path = target.with_name(
+        f".{target.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.epub"
+    )
+    try:
+        try:
+            epub.write_epub(str(tmp_path), book, {"version": "3.0"})
+        except Exception as exc:
+            raise IOError(f"No se pudo escribir el EPUB temporal: {exc}") from exc
+        if not tmp_path.is_file() or tmp_path.stat().st_size <= 0:
+            raise IOError(
+                "EbookLib no generó el archivo de salida (posible error de permisos o de disco)."
+            )
+        validate_epub_file(tmp_path)
+        try:
+            os.replace(tmp_path, target)
+        except OSError as exc:
+            raise IOError(
+                f"No se pudo reemplazar el archivo de salida '{target}': {exc}"
+            ) from exc
+    finally:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
 
 def translate_epub(
     file_path: str,
@@ -18,7 +238,7 @@ def translate_epub(
     model: str = 'Google',
     source_language: str = 'English',
     max_workers: Optional[int] = None
-):
+) -> TranslationOutcome:
     """
     Translates the content of an EPUB file to Spanish and saves it to a new file.
 
@@ -28,9 +248,16 @@ def translate_epub(
         logger: An optional callable to log progress messages.
         model: Translation model to use
         source_language: Source language of the document (default 'English')
+
+    Returns:
+        TranslationOutcome con el estado real (done/partial/cancelled/failed),
+        la ruta de salida si se guardó y el error si lo hubo. El archivo de
+        salida solo se reemplaza tras escribirlo en un temporal y validarlo.
     """
     if logger is None:
         logger = lambda message: print(message)
+
+    stats = TranslationStats()
 
     try:
         book = epub.read_epub(file_path)
@@ -199,6 +426,7 @@ def translate_epub(
 
         # Fase 2: Traducción paralela continua de TODO el libro
         all_texts = [d[2] for d in all_translatable_data]
+        stats.total = len(all_texts)
         chapter_progress_counters = {i: 0 for i in range(len(chapters))}
         global_processed = [0] # List for closure reference
 
@@ -216,8 +444,32 @@ def translate_epub(
             stop_event=stop_event,
             model=model,
             source_language=source_language,
-            max_workers=max_workers
+            max_workers=max_workers,
+            stats=stats,
         )
+
+        cancelled = bool((stop_event is not None and stop_event.is_set()) or stats.cancelled)
+        if cancelled:
+            logger("Traducción cancelada por el usuario; no se guarda el EPUB.")
+            return TranslationOutcome(
+                status=STATUS_CANCELLED,
+                total=stats.total,
+                failed=stats.failed,
+                error="Cancelado por el usuario",
+            )
+
+        status = status_from_stats(stats, cancelled=False)
+        if status == STATUS_FAILED:
+            err = stats.error or (
+                f"La traducción falló: {stats.failed} de {stats.total} segmentos sin traducir."
+            )
+            logger(f"Error: {err}")
+            return TranslationOutcome(
+                status=STATUS_FAILED,
+                total=stats.total,
+                failed=stats.failed,
+                error=err,
+            )
 
         # Fase 3: Aplicación de resultados y guardado
         for i, (ch_idx, tag, _) in enumerate(all_translatable_data):
@@ -231,34 +483,6 @@ def translate_epub(
         for ch_idx, soup in chapter_soups.items():
             chapters[ch_idx][1].set_content(str(soup).encode('utf-8'))
 
-            # Ensure the chapter item does not have None content to avoid write errors later
-            item_id = getattr(ch_item, 'id', 'unknown')
-            file_name = getattr(ch_item, 'file_name', 'unknown')
-            content_is_none = False
-            try:
-                current_content = None
-                try:
-                    current_content = ch_item.get_content()
-                except Exception:
-                    current_content = getattr(ch_item, 'content', None)
-                if current_content is None:
-                    content_is_none = True
-            except Exception:
-                content_is_none = True
-
-            if content_is_none:
-                logger(f"Info: Item id='{item_id}' name='{file_name}' has no content. Setting empty bytes to avoid write errors.")
-                try:
-                    # safest attempt to ensure it's not None
-                    if hasattr(ch_item, 'set_content') and callable(getattr(ch_item, 'set_content')):
-                        ch_item.set_content(b"")
-                    else:
-                        ch_item.content = b""
-                except Exception as e_set:
-                    logger(f"Error: Failed to set empty content for item id='{item_id}'. Error: {e_set}")
-            else:
-                logger(f"Debug: Item id='{item_id}' name='{file_name}' has valid content.")
-
         # Asegurar que NINGÚN ítem del libro tenga contenido None antes de escribir
         # Esto previene el error 'NoneType' has no len() en ebooklib
         for item in book.items:
@@ -268,46 +492,57 @@ def translate_epub(
             except Exception:
                 continue
 
+        if stop_event is not None and stop_event.is_set():
+            logger("Traducción cancelada por el usuario; no se guarda el EPUB.")
+            return TranslationOutcome(
+                status=STATUS_CANCELLED,
+                total=stats.total,
+                failed=stats.failed,
+                error="Cancelado por el usuario",
+            )
+
+        if _ensure_ncx(book):
+            logger("Info: el EPUB de entrada no tenía NCX; se añadió uno para que la salida sea válida.")
+
         logger(f"Saving translated EPUB to {output_path}...")
-        epub.write_epub(output_path, book, {"version": "3.0"})
+        _write_epub_atomically(output_path, book)
         logger("Translation complete.")
 
+        if status == STATUS_PARTIAL:
+            msg = (
+                f"Traducción parcial: {stats.failed} de {stats.total} "
+                "segmentos quedaron sin traducir."
+            )
+            logger(f"Advertencia: {msg}")
+            return TranslationOutcome(
+                status=STATUS_PARTIAL,
+                output_path=str(output_path),
+                total=stats.total,
+                failed=stats.failed,
+                error=msg,
+            )
+        return TranslationOutcome(
+            status=STATUS_DONE,
+            output_path=str(output_path),
+            total=stats.total,
+            failed=stats.failed,
+        )
+
     except Exception as e:
-        # Decide whether this looks like an upstream 5xx server error.
-        msg = str(e) if e is not None else ''
-        is_server_5xx = False
-        try:
-            if '500' in msg or '5xx' in msg or 'Internal Server Error' in msg:
-                is_server_5xx = True
-        except Exception:
-            is_server_5xx = False
-
-        # If this is not a 5xx server error and we have a book object, try to write an _error EPUB
-        try:
-            if not is_server_5xx and 'book' in locals() and book is not None:
-                import os
-                base, ext = os.path.splitext(output_path)
-                if not ext:
-                    ext = '.epub'
-                error_path = f"{base}_error{ext}"
-                try:
-                    epub.write_epub(error_path, book, {"version": "3.0"})
-                    logger(f"Wrote error EPUB to {error_path} due to exception.")
-                except Exception as e_write:
-                    logger(f"Failed to write error EPUB to {error_path}: {e_write}")
-        except Exception:
-            # swallow errors while attempting to write error file
-            pass
-
         logger(f"An error occurred while processing the EPUB file: {e}")
-        raise e
+        return TranslationOutcome(
+            status=STATUS_FAILED,
+            total=stats.total,
+            failed=stats.failed,
+            error=str(e),
+        )
 
 def create_epub_from_texts(
     texts: List[str], 
     title: str, 
     output_path: str,
     logger: Optional[Callable[[str], None]] = None
-):
+) -> TranslationOutcome:
     """
     Creates a new EPUB file from a list of texts.
 
@@ -363,9 +598,22 @@ def create_epub_from_texts(
 
         book.spine = ['nav'] + chapters
 
+        _ensure_ncx(book)
         logger(f"Creating EPUB file at {output_path}...")
-        epub.write_epub(output_path, book, {"version": "3.0"})
+        _write_epub_atomically(output_path, book)
         logger("EPUB creation complete.")
+        return TranslationOutcome(
+            status=STATUS_DONE,
+            output_path=str(output_path),
+            total=len(texts),
+            failed=0,
+        )
 
     except Exception as e:
         logger(f"An error occurred while creating the EPUB file: {e}")
+        return TranslationOutcome(
+            status=STATUS_FAILED,
+            total=len(texts),
+            failed=len(texts),
+            error=str(e),
+        )

@@ -107,6 +107,22 @@ python -m src.main "mi_libro.epub"
 python -m src.main "documento.pdf"
 ```
 
+Códigos de salida del CLI:
+
+- `0`: traducción completa y archivo de salida verificado.
+- `1`: error; no se guardó ninguna salida nueva.
+- `2`: traducción parcial (salida guardada con advertencias) o uso incorrecto.
+
+---
+
+## 🛡️ Seguridad de datos
+
+- **Escritura atómica y validada**: la salida se escribe primero en un archivo temporal, se valida (ZIP, manifiesto, spine, relectura con ebooklib y NCX) y solo entonces reemplaza al archivo final. Si algo falla, la traducción anterior queda intacta.
+- **Cancelar no sobrescribe**: al cancelar una traducción no se guarda el archivo en curso. Si falla la mitad o más de los segmentos, no se guarda ninguna salida nueva y se informa del error; si fallan menos, se marca como traducción parcial.
+- **Cierre limpio**: si cierras la ventana con una traducción en curso se pide confirmación y se cancela; la aplicación no queda trabajando en segundo plano.
+- **EPUB3 sin NCX**: se añade un NCX a la salida para que el EPUB generado sea válido y se pueda releer.
+- **Sin éxito falso**: la interfaz y el CLI solo anuncian éxito si el archivo de salida existe y pasó la validación.
+
 ---
 
 ## 📁 Estructura del Proyecto
@@ -120,6 +136,7 @@ FacilEpub/
 │   ├── ollama_translator.py # Soporte Ollama
 │   ├── epub_handler.py      # Procesador EPUB
 │   ├── epub_viewer.py       # Visor EPUB
+│   ├── results.py           # Estados y resultados de traducción
 │   └── pdf_handler.py       # Procesador PDF
 ├── tests/                   # Pruebas automáticas
 ├── .github/workflows/       # Integración continua (GitHub Actions)

@@ -14,6 +14,11 @@ import requests
 from pathlib import Path
 from collections import deque
 
+try:
+    from .results import TranslationStats
+except ImportError:  # ejecución directa: python src/translator.py
+    from results import TranslationStats
+
 # ============================================================
 # CONFIGURACIÓN DE LÍMITES DE GOOGLE TRANSLATE (NO OFICIAL)
 # ============================================================
@@ -396,7 +401,8 @@ def translate_text_to_spanish(
     source_language: str = "English",
     ollama_url: str = None,
     ollama_model: str = "qwen2.5:7b", # New parameter for specific Ollama model
-    max_workers: Optional[int] = None
+    max_workers: Optional[int] = None,
+    stats: Optional[TranslationStats] = None,
 ) -> List[str]:
     """
     Translates a list of texts to Spanish using the specified model.
@@ -410,10 +416,21 @@ def translate_text_to_spanish(
         source_language: Source language name (e.g., "English", "Japanese")
         ollama_url: Optional custom Ollama API URL
         ollama_model: Specific Ollama model to use (e.g., "qwen2.5:7b")
+        stats: Optional TranslationStats; se rellena con total, fallidos,
+            cancelación y error para que el llamador decida si guardar la salida.
 
     Returns:
-        A list of translated strings in the same order as the input.
+        A list of translated strings in the same order as the input. Los textos
+        que no se puedan traducir se devuelven en su idioma original y se
+        contabilizan en ``stats.failed``.
     """
+    if stats is None:
+        stats = TranslationStats()
+    stats.total = len(texts)
+    stats.failed = 0
+    stats.cancelled = False
+    stats.error = None
+
     if not texts:
         return []
 
@@ -457,6 +474,7 @@ def translate_text_to_spanish(
                 total_count = len(texts)
                 for i, text in enumerate(texts):
                     if stop_event and stop_event.is_set():
+                        stats.cancelled = True
                         logger("Translation cancelled by user.")
                         break
                     try:
@@ -464,6 +482,7 @@ def translate_text_to_spanish(
                     except Exception as e:
                         logger(f"Argos error at {i}: {e}")
                         result.append(text)
+                        stats.record_failure()
                     if progress_callback:
                         try:
                             progress_callback(i+1, total_count)
@@ -661,6 +680,7 @@ def translate_text_to_spanish(
                 total_chars = 0
                 for text in chunk:
                     if stop_event and stop_event.is_set():
+                        stats.cancelled = True
                         results.append(text)
                         continue
                     try:
@@ -671,6 +691,7 @@ def translate_text_to_spanish(
                     except Exception as e:
                         logger(f"Error traduciendo texto en bloque {start_index}: {e}")
                         results.append(text)  # fallback: original
+                        stats.record_failure()
                 # Contabilizar el chunk completo como 1 request (más preciso para el contador)
                 # El contador ya se incrementa en _do_translate_single_google
                 return results
@@ -759,11 +780,13 @@ def translate_text_to_spanish(
                         # Fallback individual
                         for idx, text in enumerate(chunk):
                             if stop_event and stop_event.is_set():
+                                stats.cancelled = True
                                 break
                             try:
                                 translated_all[start + idx] = _do_translate_single(text)
                             except Exception:
                                 translated_all[start + idx] = text
+                                stats.record_failure()
                         # Emitir finished para este chunk (con error)
                         if status_callback:
                             status_callback({'id': start, 'status': 'finished',
@@ -775,6 +798,7 @@ def translate_text_to_spanish(
                         progress_callback(done, len(texts))
             
             if stop_event and stop_event.is_set():
+                stats.cancelled = True
                 return texts
             
             # Guardar caché al finalizar
@@ -789,12 +813,14 @@ def translate_text_to_spanish(
         results = []
         for i, text in enumerate(texts):
             if stop_event and stop_event.is_set():
+                stats.cancelled = True
                 return texts
             try:
                 results.append(_do_translate_single(text))
             except Exception as e:
                 logger(f"Error traduciendo texto {i}: {e}")
                 results.append(text)
+                stats.record_failure()
             if progress_callback:
                 progress_callback(i + 1, len(texts))
         
@@ -803,6 +829,8 @@ def translate_text_to_spanish(
         return results
         
     except Exception as e:
+        stats.error = str(e)
+        stats.failed = stats.total
         logger(f"An error occurred during the translation setup: {e}")
         return texts
 

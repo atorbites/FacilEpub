@@ -8,6 +8,7 @@ import time
 from .translator import translate_text_to_spanish
 from .pdf_handler import extract_text_from_pdf
 from .epub_handler import translate_epub, create_epub_from_texts
+from .results import TranslationStats, status_from_stats, STATUS_FAILED
 
 class App(ctk.CTk):
     def __init__(self):
@@ -111,7 +112,11 @@ class App(ctk.CTk):
         try:
             if file_extension == '.epub':
                 self.log("Translating EPUB file...")
-                translate_epub(str(input_path), str(output_path), logger=self.log)
+                outcome = translate_epub(str(input_path), str(output_path), logger=self.log)
+                if outcome.status == "failed":
+                    raise RuntimeError(outcome.error or "Translation failed")
+                if outcome.status == "cancelled":
+                    raise RuntimeError("Translation cancelled")
             elif file_extension == '.pdf':
                 self.log("Step 1/3: Extracting text from PDF...")
                 pdf_pages_text = extract_text_from_pdf(str(input_path))
@@ -120,14 +125,17 @@ class App(ctk.CTk):
                 self.log(f"Successfully extracted text from {len(pdf_pages_text)} pages.")
                 
                 self.log(f"Step 2/3: Translating {len(pdf_pages_text)} pages...")
-                translated_pages = translate_text_to_spanish(pdf_pages_text, logger=self.log)
-                if not translated_pages:
-                    raise ValueError("Translation failed.")
+                stats = TranslationStats(total=len(pdf_pages_text))
+                translated_pages = translate_text_to_spanish(pdf_pages_text, logger=self.log, stats=stats)
+                if not translated_pages or status_from_stats(stats) == STATUS_FAILED:
+                    raise RuntimeError(stats.error or "Translation failed")
                 self.log("Text translated successfully.")
 
                 self.log("Step 3/3: Creating translated EPUB file...")
                 book_title = input_path.stem
-                create_epub_from_texts(translated_pages, book_title, str(output_path), logger=self.log)
+                outcome = create_epub_from_texts(translated_pages, book_title, str(output_path), logger=self.log)
+                if outcome.status == "failed":
+                    raise RuntimeError(outcome.error or "Could not create the EPUB file")
                 self.log("EPUB file created.")
             
             self.log(f"Translation complete! Saved to {output_filename}", color="green")

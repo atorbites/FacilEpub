@@ -29,6 +29,18 @@ from .pdf_handler import extract_text_from_pdf
 from .epub_handler import translate_epub, create_epub_from_texts
 from .epub_viewer import extract_epub_content, get_epub_metadata
 from .ollama_translator import check_ollama_available, is_ollama_model_installed, get_ollama_model_vram_estimate, pull_ollama_model
+from .results import (
+    BatchResult,
+    FileResult,
+    TranslationStats,
+    STATUS_DONE,
+    STATUS_PARTIAL,
+    STATUS_CANCELLED,
+    STATUS_FAILED,
+    STATUS_LABELS,
+    status_from_stats,
+    summarize_batch,
+)
 import ebooklib
 from ebooklib import epub
 from langdetect import detect, LangDetectException
@@ -247,13 +259,18 @@ class WorkerSignals(QObject):
     preview = Signal(object)  # payload dict with original and translations
     usage = Signal(int, int, str)  # count, limit, date
     thread_status = Signal(dict)  # payload: {'id': int, 'status': str, 'model': str, 'elapsed': float}
-    finished = Signal(str)  # output path or message
+    finished = Signal(object)  # BatchResult con el estado real del lote
     epub_viewer = Signal(dict)  # payload: {'book_title': str, 'chapters': list, 'metadata': dict, 'file_path': str}
+    ollama_status = Signal(object)  # resultado de la sonda de Ollama (hilo -> GUI)
+    ollama_download_done = Signal(bool)  # fin de la descarga de un modelo
 
 
 class TranslatorWorker(threading.Thread):
     def __init__(self, files, options, signals: WorkerSignals):
-        super().__init__()
+        # Daemon: si la ventana se cierra y el worker no ha terminado en el
+        # tiempo de espera de closeEvent, el proceso no queda vivo en segundo
+        # plano. La escritura atómica protege la salida anterior.
+        super().__init__(daemon=True, name="FacilEpubTranslator")
         # files: list of paths to process
         raw_files = files if isinstance(files, (list, tuple)) else [files]
         self.files = []
@@ -273,184 +290,290 @@ class TranslatorWorker(threading.Thread):
     def cancel(self):
         self._stop_event.set()
 
-    def run(self):
+    def _output_dirs(self, input_path: Path):
+        """Directorios de salida únicos y resueltos para un archivo."""
+        out_dirs = []
+        if self.options.get('output_same', True):
+            out_dirs.append(str(input_path.parent))
+        custom_dirs = self.options.get('output_custom_dirs', []) or []
+        custom_enabled = self.options.get('output_custom_enabled', []) or []
+        for d, en in zip(custom_dirs, custom_enabled):
+            if en and d:
+                out_dirs.append(d)
+        seen_paths = set()
+        uniq = []
+        for d in out_dirs:
+            if not d:
+                continue
+            try:
+                p = Path(d).resolve()
+            except Exception:
+                continue
+            if p not in seen_paths:
+                seen_paths.add(p)
+                uniq.append(p)
+        return uniq
+
+    def _process_one(self, idx: int, file: str) -> FileResult:
+        """Procesa un archivo aislado: un fallo no aborta el resto del lote."""
+        input_path = Path(file)
+        output_filename = f"{input_path.stem}_es.epub"
+        ext = input_path.suffix.lower()
+
+        def logger(msg):
+            self.signals.log.emit(str(msg), "black")
+
+        def thread_status_cb(data):
+            self.signals.thread_status.emit(data)
+
         try:
-            for idx, file in enumerate(self.files, start=1):
-                if self._stop_event.is_set():
-                    self.signals.log.emit("Cancelled by user.", "red")
-                    break
+            uniq_out_paths = self._output_dirs(input_path)
+            self.signals.thread_status.emit({'status': 'clear'})
+            self.signals.progress.emit(0)
+            self.signals.log.emit(
+                f"Processing ({idx}/{len(self.files)}): {input_path.name}", "black"
+            )
 
-                input_path = Path(file)
-                output_filename = f"{input_path.stem}_es.epub"
-                # determine output directories for this file based on options
-                out_dirs = []
-                if self.options.get('output_same', True):
-                    out_dirs.append(str(input_path.parent))
-                custom_dirs = self.options.get('output_custom_dirs', []) or []
-                custom_enabled = self.options.get('output_custom_enabled', []) or []
-                for d, en in zip(custom_dirs, custom_enabled):
-                    if en and d:
-                        out_dirs.append(d)
-                # make unique and keep order by resolving paths
-                seen_paths = set()
-                uniq_out_paths = []
-                for d in out_dirs:
-                    if not d: continue
-                    try:
-                        p = Path(d).resolve()
-                        if p not in seen_paths:
-                            seen_paths.add(p)
-                            uniq_out_paths.append(p)
-                    except Exception:
-                        continue
-                ext = input_path.suffix.lower()
+            model = self.options.get('model', 'Google')
+            if model == 'Google':
+                rate_delay = self.options.get('google_rate_delay', GOOGLE_RATE_LIMIT_DELAY)
+                set_google_rate_delay(rate_delay)
 
-                def logger(msg):
-                    self.signals.log.emit(msg, "black")
+            source_language = self.options.get('source_languages', {}).get(file, "English")
+            self.signals.log.emit(
+                f"Starting translation for {input_path.name}...", "blue"
+            )
 
-                def thread_status_cb(data):
-                    self.signals.thread_status.emit(data)
+            if not uniq_out_paths:
+                logger("No valid output directory specified.")
+                return FileResult(
+                    input_path=file,
+                    status=STATUS_FAILED,
+                    error="No se especificó una carpeta de salida válida.",
+                )
+            if ext not in ('.epub', '.pdf'):
+                logger("Unsupported file type")
+                return FileResult(
+                    input_path=file,
+                    status=STATUS_FAILED,
+                    error=f"Tipo de archivo no soportado: {ext or '(sin extensión)'}",
+                )
 
-                self.signals.thread_status.emit({'status': 'clear'})
-                # Emit per-document progress start (0)
-                self.signals.progress.emit(0)
-                self.signals.log.emit(f"Processing ({idx}/{len(self.files)}): {input_path.name}", "black")
+            first_dir = uniq_out_paths[0]
+            first_dir.mkdir(parents=True, exist_ok=True)
+            first_out_path = first_dir / output_filename
 
-                model = self.options.get('model', 'Google')
-                
-                # Aplicar rate delay configurado para Google
-                if model == 'Google':
-                    rate_delay = self.options.get('google_rate_delay', GOOGLE_RATE_LIMIT_DELAY)
-                    set_google_rate_delay(rate_delay)
-                
-                source_language = self.options.get('source_languages', {}).get(file, "English")
-                self.signals.log.emit(f"Starting translation for {input_path.name}...", "blue")
-
-                if ext == '.epub':
-                    # build chapter list from EPUB TOC (only textual chapters) and emit to GUI
+            if ext == '.epub':
+                chapter_titles = []
+                try:
+                    book = epub.read_epub(str(input_path))
+                    chapter_titles = collect_text_chapter_titles(book)
+                except Exception:
                     chapter_titles = []
-                    try:
-                        book = epub.read_epub(str(input_path))
-                        chapter_titles = collect_text_chapter_titles(book)
-                    except Exception:
-                        chapter_titles = []
+                try:
+                    self.signals.chapters.emit({'index': idx - 1, 'chapters': chapter_titles})
+                except Exception:
+                    pass
 
-                    # emit chapter structure so GUI can create bars
+                def epub_progress_cb(chapter_idx, processed, total,
+                                     total_processed_global, total_nodes_all_chapters,
+                                     current_chapter_num, total_chapters):
                     try:
-                        self.signals.chapters.emit({'index': idx-1, 'chapters': chapter_titles})
+                        chapter_pct = int(processed / total * 100) if total else 0
+                        self.signals.progress.emit(
+                            {'index': idx - 1, 'chapter': chapter_idx, 'percent': chapter_pct}
+                        )
+                        file_pct = (
+                            int(total_processed_global / total_nodes_all_chapters * 100)
+                            if total_nodes_all_chapters else 0
+                        )
+                        self.signals.progress.emit({'index': idx - 1, 'percent': file_pct})
                     except Exception:
                         pass
 
-                    # progress callback that receives (chapter_idx, processed, total, 
-                    #                                  total_processed_global, total_nodes_all_chapters,
-                    #                                  current_chapter_num, total_chapters)
-                    def epub_progress_cb(chapter_idx, processed, total, 
-                                        total_processed_global, total_nodes_all_chapters,
-                                        current_chapter_num, total_chapters):
-                        try:
-                            # chapter-level progress: (processed in this chapter / total in this chapter)
-                            chapter_pct = int(processed / total * 100) if total else 0
-                            self.signals.progress.emit({'index': idx-1, 'chapter': chapter_idx, 'percent': chapter_pct})
-                            
-                            # file-level progress: TRUE global progress (total / total_all)
-                            file_pct = int(total_processed_global / total_nodes_all_chapters * 100) if total_nodes_all_chapters else 0
-                            self.signals.progress.emit({'index': idx-1, 'percent': file_pct})
-                        except Exception:
-                            pass
-
-                    if not uniq_out_paths:
-                        logger("No valid output directory specified.")
-                        continue
-
-                    # Translate once to the first directory
-                    first_dir = uniq_out_paths[0]
-                    first_dir.mkdir(parents=True, exist_ok=True)
-                    first_out_path = first_dir / output_filename
-                    
-                    translate_epub(
-                        str(input_path), 
-                        str(first_out_path), 
-                        logger=logger, 
-                        progress_callback=epub_progress_cb, 
-                        thread_status_callback=thread_status_cb,
-                        stop_event=self._stop_event, 
-                        model=model, 
-                        source_language=source_language,
-                        max_workers=self.options.get('max_workers')
+                outcome = translate_epub(
+                    str(input_path),
+                    str(first_out_path),
+                    logger=logger,
+                    progress_callback=epub_progress_cb,
+                    thread_status_callback=thread_status_cb,
+                    stop_event=self._stop_event,
+                    model=model,
+                    source_language=source_language,
+                    max_workers=self.options.get('max_workers'),
+                )
+                base_status = outcome.status
+                error = outcome.error
+                total = outcome.total
+                failed = outcome.failed
+            else:
+                logger("Extracting text from PDF...")
+                pages = extract_text_from_pdf(str(input_path))
+                if not pages:
+                    return FileResult(
+                        input_path=file,
+                        status=STATUS_FAILED,
+                        error="No se pudo extraer texto del PDF (¿cifrado, escaneado o corrupto?).",
                     )
-                    self.signals.log.emit(f"Saved: {first_out_path}", "green")
+                logger(f"Extracted {len(pages)} pages")
 
-                    # Copy to additional directories
-                    for i in range(1, len(uniq_out_paths)):
-                        other_dir = uniq_out_paths[i]
-                        other_dir.mkdir(parents=True, exist_ok=True)
-                        other_path = other_dir / output_filename
-                        shutil.copy2(first_out_path, other_path)
-                        self.signals.log.emit(f"Saved: {other_path}", "green")
+                def progress_cb(processed, total):
+                    pct = int(processed / total * 100) if total else 0
+                    self.signals.progress.emit({'index': idx - 1, 'percent': pct})
 
-                    if model == 'Google':
-                        self.signals.usage.emit(*get_google_request_usage())
-                    # mark document done
-                    self.signals.progress.emit({'index': idx-1, 'percent': 100})
-
-                elif ext == '.pdf':
-                    logger("Extracting text from PDF...")
-                    pages = extract_text_from_pdf(str(input_path))
-                    if not pages:
-                        raise ValueError("Could not extract text from PDF")
-                    logger(f"Extracted {len(pages)} pages")
-
-                    # translate with progress callback and stop_event
-                    # unified dict format like EPUB: {'index': idx, 'percent': pct}
-                    def progress_cb(processed, total):
-                        pct = int(processed / total * 100) if total else 0
-                        self.signals.progress.emit({'index': idx-1, 'percent': pct})
-
-                    translated = translate_text_to_spanish(
-                        pages,
-                        logger=logger,
-                        progress_callback=progress_cb,
-                        status_callback=thread_status_cb,
-                        stop_event=self._stop_event,
-                        model=model,
-                        source_language=source_language,
-                        max_workers=self.options.get('max_workers')
+                stats = TranslationStats(total=len(pages))
+                translated = translate_text_to_spanish(
+                    pages,
+                    logger=logger,
+                    progress_callback=progress_cb,
+                    status_callback=thread_status_cb,
+                    stop_event=self._stop_event,
+                    model=model,
+                    source_language=source_language,
+                    max_workers=self.options.get('max_workers'),
+                    stats=stats,
+                )
+                cancelled = bool(self._stop_event.is_set() or stats.cancelled)
+                if cancelled:
+                    return FileResult(
+                        input_path=file,
+                        status=STATUS_CANCELLED,
+                        error="Cancelado por el usuario",
+                        total=stats.total,
+                        failed=stats.failed,
+                    )
+                base_status = status_from_stats(stats, cancelled=False)
+                error = stats.error
+                total = stats.total
+                failed = stats.failed
+                if base_status == STATUS_FAILED:
+                    err = error or (
+                        f"La traducción falló: {failed} de {total} segmentos sin traducir."
+                    )
+                    logger(f"Error: {err}")
+                    return FileResult(
+                        input_path=file,
+                        status=STATUS_FAILED,
+                        error=err,
+                        total=total,
+                        failed=failed,
+                    )
+                outcome = create_epub_from_texts(
+                    translated,
+                    input_path.stem,
+                    str(first_out_path),
+                    logger=logger,
+                )
+                if outcome.status == STATUS_FAILED:
+                    return FileResult(
+                        input_path=file,
+                        status=STATUS_FAILED,
+                        error=outcome.error,
+                        total=total,
+                        failed=failed,
                     )
 
-                    # Note: global deduplication of pages was removed by user request.
+            if base_status == STATUS_CANCELLED:
+                return FileResult(
+                    input_path=file,
+                    status=STATUS_CANCELLED,
+                    error=error or "Cancelado por el usuario",
+                    total=total,
+                    failed=failed,
+                )
+            if base_status == STATUS_FAILED:
+                err = error or "La traducción falló."
+                logger(f"Error: {err}")
+                return FileResult(
+                    input_path=file,
+                    status=STATUS_FAILED,
+                    error=err,
+                    total=total,
+                    failed=failed,
+                )
+            if not first_out_path.is_file():
+                return FileResult(
+                    input_path=file,
+                    status=STATUS_FAILED,
+                    error="No se encontró el archivo de salida tras la traducción.",
+                    total=total,
+                    failed=failed,
+                )
 
-                    if not uniq_out_paths:
-                        logger("No valid output directory specified.")
-                        continue
+            self.signals.log.emit(f"Saved: {first_out_path}", "green")
+            copies = []
+            copy_errors = []
+            for other_dir in uniq_out_paths[1:]:
+                try:
+                    other_dir.mkdir(parents=True, exist_ok=True)
+                    other_path = other_dir / output_filename
+                    shutil.copy2(first_out_path, other_path)
+                    copies.append(str(other_path))
+                    self.signals.log.emit(f"Saved: {other_path}", "green")
+                except Exception as exc:
+                    copy_errors.append(f"{other_dir}: {exc}")
+                    self.signals.log.emit(f"Error copiando a {other_dir}: {exc}", "red")
 
-                    first_dir = uniq_out_paths[0]
-                    first_dir.mkdir(parents=True, exist_ok=True)
-                    first_out_path = first_dir / output_filename
-                    create_epub_from_texts(translated, input_path.stem, str(first_out_path), logger=logger)
-                    self.signals.log.emit(f"Saved: {first_out_path}", "green")
+            status = base_status
+            if copy_errors:
+                if status == STATUS_DONE:
+                    status = STATUS_PARTIAL
+                copy_msg = "No se pudo copiar a: " + "; ".join(copy_errors)
+                error = f"{error}; {copy_msg}" if error else copy_msg
 
-                    # Copy to other directories
-                    for i in range(1, len(uniq_out_paths)):
-                        other_dir = uniq_out_paths[i]
-                        other_dir.mkdir(parents=True, exist_ok=True)
-                        other_path = other_dir / output_filename
-                        shutil.copy2(first_out_path, other_path)
-                        self.signals.log.emit(f"Saved: {other_path}", "green")
+            if status == STATUS_PARTIAL:
+                detail = f" ({failed}/{total} segmentos sin traducir)" if failed else ""
+                self.signals.log.emit(
+                    f"Advertencia: {input_path.name} se guardó parcialmente{detail}.",
+                    "blue",
+                )
 
-                    if model == 'Google':
-                        self.signals.usage.emit(*get_google_request_usage())
-                    self.signals.progress.emit({'index': idx-1, 'percent': 100})
-
-                else:
-                    logger("Unsupported file type")
-
-            # finished processing batch
-            self.signals.finished.emit("batch_done")
-
+            if model == 'Google':
+                self.signals.usage.emit(*get_google_request_usage())
+            self.signals.progress.emit({'index': idx - 1, 'percent': 100})
+            return FileResult(
+                input_path=file,
+                status=status,
+                output_path=str(first_out_path),
+                error=error,
+                total=total,
+                failed=failed,
+                copies=copies,
+            )
         except Exception as e:
             self.signals.log.emit(f"Error: {e}", "red")
-            self.signals.finished.emit("")
+            return FileResult(input_path=file, status=STATUS_FAILED, error=str(e))
 
+    def run(self):
+        results = []
+        cancel_logged = False
+        try:
+            for idx, file in enumerate(self.files, start=1):
+                if self._stop_event.is_set():
+                    if not cancel_logged:
+                        self.signals.log.emit("Cancelled by user.", "red")
+                        cancel_logged = True
+                    results.append(
+                        FileResult(
+                            input_path=file,
+                            status=STATUS_CANCELLED,
+                            error="Cancelado por el usuario",
+                        )
+                    )
+                    continue
+                result = self._process_one(idx, file)
+                results.append(result)
+                if result.status == STATUS_CANCELLED and not cancel_logged:
+                    cancel_logged = True
+                    self.signals.log.emit("Cancelled by user.", "red")
+            batch = BatchResult(files=results, cancelled=cancel_logged)
+            batch.status = batch.combine_status()
+            self.signals.finished.emit(batch)
+        except Exception as e:
+            self.signals.log.emit(f"Error: {e}", "red")
+            batch = BatchResult(files=results, error=str(e))
+            batch.status = batch.combine_status()
+            self.signals.finished.emit(batch)
 
 class EPUBViewerWindow(QMainWindow):
     """Ventana independiente para visualizar el contenido de un EPUB."""
@@ -617,6 +740,7 @@ class App(QMainWindow):
         # Lista para guardar referencias de ventanas abiertas (evitar garbage collection)
         self.epub_viewers = []
         self.current_worker = None
+        self._closing = False
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -947,6 +1071,8 @@ class App(QMainWindow):
         self.signals.usage.connect(self.on_google_usage_update)
         self.signals.thread_status.connect(self.update_thread_status)
         self.signals.epub_viewer.connect(self.show_epub_viewer_window)
+        self.signals.ollama_status.connect(self._apply_ollama_status)
+        self.signals.ollama_download_done.connect(self._on_ollama_download_done)
         self.analysis_finished.connect(self._apply_analysis)
 
         # load preferences
@@ -1129,19 +1255,61 @@ class App(QMainWindow):
         if self.file_paths:
             self.preview_btn.setEnabled(True)
 
+    def _set_controls_enabled(self, enabled: bool):
+        """Habilita o deshabilita los controles que no deben cambiar en caliente."""
+        widgets = [
+            self.translate_btn, self.select_btn, self.add_files_btn,
+            self.add_folder_btn, self.preview_btn, self.move_up_btn,
+            self.move_down_btn, self.sort_btn, self.remove_btn,
+            self.read_epub_btn, self.model_combo, self.configure_model_btn,
+            self.threads_spin, self.rate_delay_spin, self.out_same_chk,
+            self.chk_remove_blank, self.doc_tree, self.ollama_options_widget,
+        ]
+        for w in widgets:
+            try:
+                w.setEnabled(enabled)
+            except Exception:
+                pass
+        for chk, edit, browse in self.custom_dirs_widgets:
+            for w in (chk, edit, browse):
+                try:
+                    w.setEnabled(enabled)
+                except Exception:
+                    pass
+        if enabled:
+            self.translate_btn.setEnabled(bool(self.file_paths))
+            self.preview_btn.setEnabled(bool(self.file_paths))
+            if self.model_combo.currentText() == "Ollama":
+                self.threads_spin.setEnabled(False)
+
+    def _reset_run_ui(self):
+        """Devuelve la interfaz al estado inactivo tras terminar o fallar un lote."""
+        self.progress.setVisible(False)
+        self._set_controls_enabled(True)
+        self.cancel_btn.setText("Cancelar")
+        self.cancel_btn.setEnabled(False)
+        if self.model_combo.currentText() == "Ollama":
+            self.check_ollama_models_status()
+
     def start_translation(self):
-        # gather files from list widget
+        # No permitir un segundo worker mientras el anterior siga vivo.
+        if getattr(self, 'current_worker', None) is not None:
+            QMessageBox.warning(
+                self, "FacilEpub",
+                "Ya hay una traducción en curso. Espera a que termine o cancélala.",
+            )
+            return
+
         files = list(self.file_paths)
         if not files:
             QMessageBox.warning(self, "Aviso", "No hay archivos en la lista")
             return
 
-        # build output dirs options
         custom_dirs = [w[1].text().strip() for w in self.custom_dirs_widgets]
         custom_enabled = [w[0].isChecked() for w in self.custom_dirs_widgets]
 
         # Cache de idiomas detectados para no repetir el proceso pesado en el worker
-        source_langs = {p: self.doc_tree.topLevelItem(i).text(1).split('|')[0].strip() 
+        source_langs = {p: self.doc_tree.topLevelItem(i).text(1).split('|')[0].strip()
                        for i, p in enumerate(self.file_paths)}
 
         model = self.model_combo.currentText() if hasattr(self, 'model_combo') else 'Google'
@@ -1158,21 +1326,6 @@ class App(QMainWindow):
             'google_rate_delay': self.rate_delay_spin.value() / 1000.0 if hasattr(self, 'rate_delay_spin') else get_google_rate_delay()
         }
 
-        # persist preferences (includes model)
-        self.save_preferences()
-
-        self.progress.setVisible(True)
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        self.translate_btn.setEnabled(False)
-        self.select_btn.setEnabled(False)
-        self.add_files_btn.setEnabled(False)
-        self.add_folder_btn.setEnabled(False)
-        self.cancel_btn.setEnabled(True)
-
-        # initialize progress tracking for all files
-        self.file_progress_status = {i: {'percent': 0, 'status': 'En espera'} for i in range(len(files))}
-
         if model == "Ollama":
             try:
                 selected_ollama_model = options['ollama_model']
@@ -1180,40 +1333,105 @@ class App(QMainWindow):
                     QMessageBox.warning(self, "Modelo Ollama no instalado",
                                         f"El modelo '{selected_ollama_model}' no está instalado en Ollama. "
                                         "Por favor, descárgalo o selecciona otro modelo.")
-                    self.progress.setVisible(False)
-                    self.translate_btn.setEnabled(True)
-                    self.select_btn.setEnabled(True)
-                    self.add_files_btn.setEnabled(True)
-                    self.add_folder_btn.setEnabled(True)
-                    self.cancel_btn.setEnabled(False)
                     return
             except Exception as e:
                 self.signals.log.emit(f"Error verificando modelo Ollama: {e}", "red")
                 QMessageBox.critical(self, "Error de Ollama", "No se pudo verificar el estado de Ollama. Asegúrate de que esté corriendo.")
-                self.on_finished("") # Reset UI state
                 return
+
+        # persist preferences (includes model)
+        self.save_preferences()
+
+        self._closing = False
+        self.progress.setVisible(True)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self._set_controls_enabled(False)
+        self.cancel_btn.setText("Cancelar")
+        self.cancel_btn.setEnabled(True)
+
+        # initialize progress tracking for all files
+        self.file_progress_status = {i: {'percent': 0, 'status': 'En espera'} for i in range(len(files))}
+
         self.worker = TranslatorWorker(files, options, self.signals)
+        self.current_worker = self.worker
         self.worker.start()
 
-        # store reference for cancellation
-        self.current_worker = self.worker
+    def on_finished(self, result):
+        """Gestiona el final real del lote (BatchResult) y actualiza la UI."""
+        if not isinstance(result, BatchResult):
+            # Nunca se anuncia éxito sin un resultado estructurado y validado.
+            result = BatchResult(
+                status=STATUS_FAILED,
+                error="Señal de finalización inválida.",
+            )
 
-    def on_finished(self, output_path):
-        self.progress.setVisible(False)
-        self.translate_btn.setEnabled(True)
-        self.select_btn.setEnabled(True)
-        self.add_files_btn.setEnabled(True)
-        self.add_folder_btn.setEnabled(True)
-        self.cancel_btn.setEnabled(False)
-        if output_path:
-            msg = "¡Lista procesada! Traducción completada con éxito. Tus libros ahora hablan español. 📚✨"
-            QMessageBox.information(self, "FacilEpub", msg)
-            self.signals.log.emit(msg, "green")
-        else:
-            self.signals.log.emit("Proceso terminado con errores.", "red")
+        if getattr(self, '_closing', False):
+            # La ventana se está cerrando: no mostrar diálogos ni actualizar UI.
+            self.current_worker = None
+            return
 
-        # clear current worker
         self.current_worker = None
+        self._reset_run_ui()
+
+        # Reflejar el estado real en la lista de archivos.
+        for i, fr in enumerate(result.files):
+            try:
+                if i >= len(self.file_paths):
+                    break
+                item = self.doc_tree.topLevelItem(i)
+                if item is not None:
+                    item.setText(3, STATUS_LABELS.get(fr.status, fr.status))
+                    item.setToolTip(3, fr.error or "")
+                if fr.status in (STATUS_DONE, STATUS_PARTIAL) and i < len(self.doc_progress_bars):
+                    self.doc_progress_bars[i].setValue(100)
+            except Exception:
+                pass
+
+        level, title, message = summarize_batch(result)
+        if level == "success":
+            self.signals.log.emit(message, "green")
+            QMessageBox.information(self, title, message)
+        elif level == "info":
+            self.signals.log.emit(message, "blue")
+            QMessageBox.information(self, title, message)
+        else:
+            self.signals.log.emit(message, "red")
+            QMessageBox.warning(self, title, message)
+
+    def closeEvent(self, event):
+        """Pide confirmación y evita dejar un worker oculto al cerrar la ventana."""
+        worker = getattr(self, 'current_worker', None)
+        if worker is None or not worker.is_alive():
+            self._closing = True
+            event.accept()
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "FacilEpub",
+            "Hay una traducción en curso. ¿Quieres cancelarla y salir?\n\n"
+            "El archivo en curso no se guardará y las traducciones anteriores no se modifican.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            event.ignore()
+            return
+
+        self._closing = True
+        worker.cancel()
+        self.signals.log.emit("Cancelando antes de cerrar...", "red")
+        worker.join(timeout=5.0)
+        if worker.is_alive():
+            QMessageBox.information(
+                self,
+                "FacilEpub",
+                "La petición en curso no ha terminado todavía. La aplicación se cerrará y no se "
+                "guardará el archivo en curso; la salida anterior no se modifica.",
+            )
+        event.accept()
+
     def sort_items(self):
         self.file_paths.sort(key=lambda x: x.lower())
         self.refresh_doc_tree()
@@ -1275,19 +1493,15 @@ class App(QMainWindow):
             return
 
     def cancel_translation(self):
-        if hasattr(self, 'current_worker') and self.current_worker:
-            self.current_worker.cancel()
-            self.signals.log.emit("Cancel requested...", "red")
-            # Re-enable buttons if translation was cancelled
-            self.translate_btn.setEnabled(True)
-            self.select_btn.setEnabled(True)
-            self.add_files_btn.setEnabled(True)
-            self.add_folder_btn.setEnabled(True)
-            if self.model_combo.currentText() == "Ollama":
-                self.ollama_qwen_model_combo.setEnabled(True)
-                self.ollama_qwen_14b_download_btn.setEnabled(True)
-                self.ollama_qwen_7b_download_btn.setEnabled(True)
-            self.cancel_btn.setEnabled(False)
+        worker = getattr(self, 'current_worker', None)
+        if worker is None:
+            return
+        worker.cancel()
+        self.cancel_btn.setEnabled(False)
+        self.signals.log.emit(
+            "Cancelando... se esperará a que termine la petición en curso.",
+            "red",
+        )
 
     # batch helpers
     def update_ollama_ui(self, current_text):
@@ -1304,72 +1518,101 @@ class App(QMainWindow):
                 self.threads_spin.setValue(8) # Restaurar default para nubes
 
     def check_ollama_models_status(self):
-        # This function will run in a separate thread to avoid blocking the UI
+        """Comprueba Ollama en un hilo y envía el resultado a la GUI por señal."""
         def _check():
+            payload = {'available': False, 'error': None, 'models': {}}
             try:
-                ollama_available = check_ollama_available()
-                if ollama_available:
-                    self.signals.log.emit("Ollama server is running.", "blue")
-                    self.ollama_status_label.setText("Ollama: Conectado")
-                    self.ollama_status_label.setStyleSheet("font-weight: bold; color: green;")
-                else:
-                    self.signals.log.emit("Ollama server not found. Please ensure 'ollama serve' is running.", "red")
-                    self.ollama_status_label.setText("Ollama: No conectado")
-                    self.ollama_status_label.setStyleSheet("font-weight: bold; color: red;")
-                    # Disable model selection and download buttons if Ollama is not running
-                    self.ollama_qwen_model_combo.setEnabled(False)
-                    self.ollama_qwen_14b_download_btn.setEnabled(False)
-                    self.ollama_qwen_7b_download_btn.setEnabled(False)
-                    return
-
-                self.ollama_qwen_model_combo.setEnabled(True)
-
-                # Check qwen2.5:14b
-                model_14b = "qwen2.5:14b"
-                is_14b_installed = is_ollama_model_installed(model_14b)
-                vram_14b = get_ollama_model_vram_estimate(model_14b)
-                self.ollama_qwen_14b_status_label.setText(f"{model_14b}: {'Instalado' if is_14b_installed else 'No instalado'} (VRAM: {vram_14b})")
-                self.ollama_qwen_14b_status_label.setStyleSheet(f"color: {'green' if is_14b_installed else 'red'};")
-                self.ollama_qwen_14b_download_btn.setText("Actualizar 14b" if is_14b_installed else "Descargar 14b")
-                self.ollama_qwen_14b_download_btn.setEnabled(True)
-
-                # Check qwen2.5:7b
-                model_7b = "qwen2.5:7b"
-                is_7b_installed = is_ollama_model_installed(model_7b)
-                vram_7b = get_ollama_model_vram_estimate(model_7b)
-                self.ollama_qwen_7b_status_label.setText(f"{model_7b}: {'Instalado' if is_7b_installed else 'No instalado'} (VRAM: {vram_7b})")
-                self.ollama_qwen_7b_status_label.setStyleSheet(f"color: {'green' if is_7b_installed else 'red'};")
-                self.ollama_qwen_7b_download_btn.setText("Actualizar 7b" if is_7b_installed else "Descargar 7b")
-                self.ollama_qwen_7b_download_btn.setEnabled(True)
-
-                # Set default Qwen model if only one is installed, or if neither, default to 7b
-                if is_7b_installed and not is_14b_installed:
-                    self.ollama_qwen_model_combo.setCurrentText(model_7b)
-                elif is_14b_installed and not is_7b_installed:
-                    self.ollama_qwen_model_combo.setCurrentText(model_14b)
-                # If both are installed, keep current selection or default to 7b if no selection was made before.
-                # If neither installed, default to 7b in combo box (already set by addItems)
-
+                available = check_ollama_available()
+                payload['available'] = bool(available)
+                if available:
+                    for model_name in ("qwen2.5:14b", "qwen2.5:7b"):
+                        payload['models'][model_name] = {
+                            'installed': bool(is_ollama_model_installed(model_name)),
+                            'vram': get_ollama_model_vram_estimate(model_name),
+                        }
             except Exception as e:
-                self.signals.log.emit(f"Error checking Ollama models: {e}", "red")
+                payload['error'] = str(e)
+            self.signals.ollama_status.emit(payload)
+
+        threading.Thread(target=_check, daemon=True).start()
+
+    def _apply_ollama_status(self, payload):
+        """Actualiza la UI de Ollama en el hilo GUI a partir del resultado de la sonda."""
+        try:
+            if not isinstance(payload, dict):
+                payload = {'available': False, 'error': 'Respuesta inválida'}
+            error = payload.get('error')
+            if error:
+                self.signals.log.emit(f"Error checking Ollama models: {error}", "red")
                 self.ollama_status_label.setText("Ollama: Error de conexión")
                 self.ollama_status_label.setStyleSheet("font-weight: bold; color: red;")
                 self.ollama_qwen_model_combo.setEnabled(False)
                 self.ollama_qwen_14b_download_btn.setEnabled(False)
                 self.ollama_qwen_7b_download_btn.setEnabled(False)
+                return
 
-        threading.Thread(target=_check, daemon=True).start()
+            if not payload.get('available'):
+                self.signals.log.emit("Ollama server not found. Please ensure 'ollama serve' is running.", "red")
+                self.ollama_status_label.setText("Ollama: No conectado")
+                self.ollama_status_label.setStyleSheet("font-weight: bold; color: red;")
+                self.ollama_qwen_model_combo.setEnabled(False)
+                self.ollama_qwen_14b_download_btn.setEnabled(False)
+                self.ollama_qwen_7b_download_btn.setEnabled(False)
+                return
+
+            self.signals.log.emit("Ollama server is running.", "blue")
+            self.ollama_status_label.setText("Ollama: Conectado")
+            self.ollama_status_label.setStyleSheet("font-weight: bold; color: green;")
+            self.ollama_qwen_model_combo.setEnabled(True)
+
+            models = payload.get('models', {})
+            info_14 = models.get("qwen2.5:14b", {})
+            installed_14 = bool(info_14.get('installed'))
+            vram_14 = info_14.get('vram', '')
+            self.ollama_qwen_14b_status_label.setText(
+                f"qwen2.5:14b: {'Instalado' if installed_14 else 'No instalado'} (VRAM: {vram_14})"
+            )
+            self.ollama_qwen_14b_status_label.setStyleSheet(
+                f"color: {'green' if installed_14 else 'red'};"
+            )
+            self.ollama_qwen_14b_download_btn.setText("Actualizar 14b" if installed_14 else "Descargar 14b")
+            self.ollama_qwen_14b_download_btn.setEnabled(True)
+
+            info_7 = models.get("qwen2.5:7b", {})
+            installed_7 = bool(info_7.get('installed'))
+            vram_7 = info_7.get('vram', '')
+            self.ollama_qwen_7b_status_label.setText(
+                f"qwen2.5:7b: {'Instalado' if installed_7 else 'No instalado'} (VRAM: {vram_7})"
+            )
+            self.ollama_qwen_7b_status_label.setStyleSheet(
+                f"color: {'green' if installed_7 else 'red'};"
+            )
+            self.ollama_qwen_7b_download_btn.setText("Actualizar 7b" if installed_7 else "Descargar 7b")
+            self.ollama_qwen_7b_download_btn.setEnabled(True)
+
+            if installed_7 and not installed_14:
+                self.ollama_qwen_model_combo.setCurrentText("qwen2.5:7b")
+            elif installed_14 and not installed_7:
+                self.ollama_qwen_model_combo.setCurrentText("qwen2.5:14b")
+        except Exception as e:
+            self.signals.log.emit(f"Error checking Ollama models: {e}", "red")
+            self.ollama_status_label.setText("Ollama: Error de conexión")
+            self.ollama_status_label.setStyleSheet("font-weight: bold; color: red;")
+            self.ollama_qwen_model_combo.setEnabled(False)
+            self.ollama_qwen_14b_download_btn.setEnabled(False)
+            self.ollama_qwen_7b_download_btn.setEnabled(False)
 
     def download_ollama_model(self, model_name: str):
         self.signals.log.emit(f"Iniciando descarga de modelo Ollama: {model_name}. Esto puede tardar...", "blue")
-        # Disable buttons during download
+        # Deshabilitar botones durante la descarga (hilo GUI)
         self.ollama_qwen_14b_download_btn.setEnabled(False)
         self.ollama_qwen_7b_download_btn.setEnabled(False)
         self.ollama_qwen_model_combo.setEnabled(False)
 
         def _download():
+            success = False
             try:
-                success = pull_ollama_model(model_name, logger=lambda msg: self.signals.log.emit(msg, "blue"))
+                success = bool(pull_ollama_model(model_name, logger=lambda msg: self.signals.log.emit(msg, "blue")))
                 if success:
                     self.signals.log.emit(f"Modelo {model_name} descargado exitosamente.", "green")
                 else:
@@ -1377,11 +1620,14 @@ class App(QMainWindow):
             except Exception as e:
                 self.signals.log.emit(f"Error durante la descarga de {model_name}: {e}", "red")
             finally:
-                # Re-enable buttons and update status after download
-                self.check_ollama_models_status()
-                self.ollama_qwen_model_combo.setEnabled(True)
+                self.signals.ollama_download_done.emit(success)
 
         threading.Thread(target=_download, daemon=True).start()
+
+    def _on_ollama_download_done(self, success: bool):
+        """Slot en el hilo GUI: refresca el estado de Ollama tras una descarga."""
+        self.ollama_qwen_model_combo.setEnabled(True)
+        self.check_ollama_models_status()
 
     def add_files(self):
         fnames, _ = QFileDialog.getOpenFileNames(
