@@ -700,6 +700,24 @@ class WriteTests(_EpubTestCase):
         )
         self.assertIn("PARRAFO UNO NUEVO", reloaded_chap1.get_content().decode("utf-8"))
 
+    def test_long_output_filename_uses_short_temporary_path(self):
+        # Causa del fallo real: destino de 248 caracteres, temporal >260.
+        # El destino cabe en Windows, pero el temporal no puede incluir su stem.
+        novela = extract_light_novel(str(self.src))
+        target_length = 250
+        available = target_length - len(str(self.tmp)) - 1
+        self.assertGreater(available, 40, "carpeta de prueba demasiado larga")
+        filename = "N" * (available - len(".epub")) + ".epub"
+        dest = self.tmp / filename
+        self.assertEqual(len(str(dest)), target_length)
+        self.assertLess(target_length, 260)
+
+        write_light_novel_epub(novela, str(dest))
+
+        self.assertTrue(dest.is_file())
+        validate_epub_file(dest)
+        self.assertEqual(self._temp_epub_artifacts(), [])
+
     def test_write_failure_preserves_destination_and_source(self):
         novela = extract_light_novel(str(self.src))
         source_before = self.src.read_bytes()

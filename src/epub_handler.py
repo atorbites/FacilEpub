@@ -265,8 +265,12 @@ def _write_epub_atomically(output_path: str, book) -> None:
     ebooklib 0.17.1 atrapa y descarta ``IOError``.
     """
     target = Path(output_path)
+    # El temporal debe tener un nombre corto: incluir el stem del destino puede
+    # superar el límite de 260 caracteres de Windows cuando el EPUB de entrada
+    # tiene un nombre largo, aunque el destino final sí quepa. EbookLib atrapa
+    # el IOError de apertura y parece que "no generó" el archivo.
     tmp_path = target.with_name(
-        f".{target.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.epub"
+        f".facilepub-{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp.epub"
     )
     try:
         try:
