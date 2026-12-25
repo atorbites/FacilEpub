@@ -1,0 +1,869 @@
+"""Pruebas de integración del orquestador de novela ligera (Hito 2).
+
+Se usa un EPUB pequeño y se simulan Google y los motores IA; no hay red ni
+claves reales. La suite cubre 100% Google, 100% IA, fallback, presupuesto,
+cancelación y ausencia de proveedor.
+"""
+
+import base64
+import tempfile
+import threading
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+from ebooklib import epub
+
+from src import light_novel_pipeline as pipeline
+from src.ai_providers import AIResponse, Usage
+from src.epub_handler import validate_epub_file
+from src.light_novel_ai import LightNovelAI
+from src.light_novel_core import FunctionSetting, resolve_preset
+from src.light_novel_models import (
+    AIFunctionResult,
+    AnalysisResult,
+    UsageRecord,
+)
+from src.results import STATUS_CANCELLED, STATUS_DONE, STATUS_FAILED, STATUS_PARTIAL
+
+
+def _make_epub(path: Path) -> None:
+    book = epub.EpubBook()
+    book.set_identifier("facilepub-ln-pipeline-test")
+    book.set_title("第一章")
+    book.set_language("ja")
+    book.add_author("Autora de Prueba")
+    book.add_metadata("DC", "publisher", "Editorial Prueba")
+
+    chapter1 = epub.EpubHtml(title="第一章", file_name="chap_01.xhtml", lang="ja")
+    chapter1.content = (
+        "<html><head><title>Cap 1</title></head><body>"
+        "<h1>第一章</h1>"
+        "<p>「こんにちは」</p>"
+        "<p>彼は歩いた。</p>"
+        "</body></html>"
+    )
+    chapter2 = epub.EpubHtml(title="第二章", file_name="chap_02.xhtml", lang="ja")
+    chapter2.content = (
+        "<html><head><title>Cap 2</title></head><body>"
+        "<h1>第二章</h1>"
+        "<p>彼女は笑った。</p>"
+        "</body></html>"
+    )
+    for item in (chapter1, chapter2):
+        book.add_item(item)
+    book.toc = (
+        epub.Link("chap_01.xhtml", "第一章", "c1"),
+        epub.Link("chap_02.xhtml", "第二章", "c2"),
+    )
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", chapter1, chapter2]
+    epub.write_epub(str(path), book, {"version": "3.0"})
+
+
+def _make_epub_with_inline_image(path: Path) -> None:
+    book = epub.EpubBook()
+    book.set_identifier("facilepub-ln-pipeline-image-test")
+    book.set_title("Libro con imagen")
+    book.set_language("ja")
+    book.add_author("Autora de Prueba")
+    image = epub.EpubImage()
+    image.id = "gaiji"
+    image.file_name = "images/gaiji.png"
+    image.media_type = "image/png"
+    image.content = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+    )
+    book.add_item(image)
+    chapter = epub.EpubHtml(title="Capítulo", file_name="chap_01.xhtml", lang="ja")
+    chapter.content = (
+        "<html><body>"
+        "<p>「こんにちは」</p>"
+        "<p>Uno.</p><p>Dos.</p><p>Tres.</p>"
+        '<p>Texto con <img src="images/gaiji.png" alt="gaiji"/> imagen.</p>'
+        "</body></html>"
+    )
+    book.add_item(chapter)
+    book.toc = (epub.Link("chap_01.xhtml", "Capítulo", "c1"),)
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", chapter]
+    epub.write_epub(str(path), book, {"version": "3.0"})
+
+
+def _make_epub_with_nested_tags(path: Path) -> None:
+    book = epub.EpubBook()
+    book.set_identifier("facilepub-ln-pipeline-nested-test")
+    book.set_title("Anidado")
+    book.set_language("ja")
+    chapter = epub.EpubHtml(title="Capítulo", file_name="chap_01.xhtml", lang="ja")
+    chapter.content = (
+        "<html><body>"
+        "<h1>Capítulo</h1>"
+        "<p>Primero.</p>"
+        "<blockquote><p>Cita interior.</p></blockquote>"
+        "<ul><li><p>Elemento con párrafo.</p></li></ul>"
+        "</body></html>"
+    )
+    book.add_item(chapter)
+    book.toc = (epub.Link("chap_01.xhtml", "Capítulo", "c1"),)
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", chapter]
+    epub.write_epub(str(path), book, {"version": "3.0"})
+
+
+def _make_epub_with_protected_ancestor(path: Path) -> None:
+    """Imagen hermana de un <p> interior: el hijo debe traducirse, la imagen no perderse."""
+    book = epub.EpubBook()
+    book.set_identifier("facilepub-ln-pipeline-protected-ancestor")
+    book.set_title("Protegido")
+    book.set_language("ja")
+    image = epub.EpubImage()
+    image.id = "gaiji"
+    image.file_name = "images/gaiji.png"
+    image.media_type = "image/png"
+    image.content = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+    )
+    book.add_item(image)
+    chapter = epub.EpubHtml(title="Capítulo", file_name="chap_01.xhtml", lang="ja")
+    chapter.content = (
+        "<html><body>"
+        "<h1>Capítulo</h1>"
+        "<p>Primero.</p>"
+        '<blockquote><p>Cita con imagen.</p><img src="images/gaiji.png" alt="gaiji"/></blockquote>'
+        '<ul><li><p>Elemento con imagen.</p><img src="images/gaiji.png" alt="gaiji"/></li></ul>'
+        "</body></html>"
+    )
+    book.add_item(chapter)
+    book.toc = (epub.Link("chap_01.xhtml", "Capítulo", "c1"),)
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", chapter]
+    epub.write_epub(str(path), book, {"version": "3.0"})
+
+
+def fake_google_factory(calls=None):
+    """Devuelve una función compatible con translate_text_to_spanish."""
+
+    def fake_google(texts, *args, **kwargs):
+        if calls is not None:
+            calls.append(list(texts))
+        stats = kwargs.get("stats")
+        if stats is not None:
+            stats.total = len(texts)
+            stats.failed = 0
+            stats.cancelled = False
+        return [f"Traducción {i + 1}" for i in range(len(texts))]
+
+    return fake_google
+
+
+class FakeEngine:
+    """Motor IA falso con uso real simbólico (tokens válidos del catálogo)."""
+
+    def __init__(self, model_id: str, *, fail_translate=False, usage=None):
+        self.model_id = model_id
+        self.fail_translate = fail_translate
+        self.usage = usage or Usage(input_tokens=100, output_tokens=50)
+        self.calls = []
+
+    def _result(self, data, purpose):
+        self.calls.append(purpose)
+        return AIFunctionResult(
+            data,
+            [
+                UsageRecord(
+                    provider="deepseek",
+                    model=self.model_id,
+                    purpose=purpose,
+                    usage=self.usage,
+                )
+            ],
+        )
+
+    def analyze(self, book_text, *, title="", max_tokens=2048):
+        return self._result(
+            AnalysisResult(
+                characters=[{"source_name": "アリス", "target_name": "Alice"}],
+                glossary=[{"source": "魔導書", "target": "grimorio"}],
+                summary="Resumen.",
+            ),
+            "analysis",
+        )
+
+    def classify(self, segments, *, analysis=None, max_tokens=2048):
+        return self._result({seg.id: "dialogue" for seg in segments}, "classification")
+
+    def translate(self, segments, *, analysis=None, context="", max_tokens=4096):
+        if self.fail_translate:
+            raise RuntimeError("fallo simulado de traducción IA")
+        return self._result(
+            {seg.id: "Hola mundo." for seg in segments}, "translation"
+        )
+
+    def review_names(self, segments, *, analysis=None, max_tokens=4096):
+        return self._result(
+            {segments[0].id: "Nombre corregido."} if segments else {},
+            "name_review",
+        )
+
+    def review_qa(self, segments, *, analysis=None, max_tokens=4096):
+        return self._result(
+            {segments[0].id: "QA corregido."} if segments else {},
+            "qa",
+        )
+
+    def translate_metadata(self, title, toc_titles, *, max_tokens=2048):
+        return self._result(
+            {
+                "title": "Título traducido",
+                "toc": [f"Índice {i + 1}" for i in range(len(toc_titles))],
+            },
+            "metadata",
+        )
+
+    def summarize_context(
+        self, chapter_text, *, title="", previous_summary="", max_tokens=1024
+    ):
+        return self._result("Resumen del capítulo.", "context")
+
+
+class InvalidJsonClient:
+    """Cliente falso: responde 200 con JSON inválido y consumo real."""
+
+    provider = "deepseek"
+
+    def __init__(self, usage):
+        self.usage = usage
+        self.calls = 0
+
+    def chat(self, messages, model, **kwargs):
+        self.calls += 1
+        return AIResponse(
+            provider="deepseek",
+            model=model,
+            text="esto no es json válido",
+            usage=self.usage,
+            latency_s=0.0,
+        )
+
+
+class RealAnalysisFailEngine(FakeEngine):
+    """Usa LightNovelAI real para analyze (falla al parsear) y FakeEngine al resto."""
+
+    def __init__(self, model_id):
+        super().__init__(model_id)
+        self.real_ai = LightNovelAI(
+            InvalidJsonClient(Usage(input_tokens=1_000_000, output_tokens=1_000_000)),
+            model_id,
+            source_language="Japanese",
+        )
+
+    @property
+    def usages(self):
+        return self.real_ai.usages
+
+    def analyze(self, *args, **kwargs):
+        return self.real_ai.analyze(*args, **kwargs)
+
+
+class CumulativeFailClassifyEngine(FakeEngine):
+    """Historial acumulativo: éxito y fallo de clasificación tras consumir tokens."""
+
+    def __init__(self, model_id, **kwargs):
+        super().__init__(model_id, **kwargs)
+        self._all_usages = []
+
+    @property
+    def usages(self):
+        return list(self._all_usages)
+
+    def _result(self, data, purpose):
+        result = super()._result(data, purpose)
+        self._all_usages.extend(result.usages)
+        return result
+
+    def classify(self, segments, *, analysis=None, max_tokens=2048):
+        self._all_usages.append(
+            UsageRecord(
+                provider="deepseek",
+                model=self.model_id,
+                purpose="classification",
+                usage=Usage(input_tokens=100, output_tokens=50),
+            )
+        )
+        raise RuntimeError("fallo simulado de clasificación")
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="facilepub-ln-pipe-")
+        self.addCleanup(self.tmp.cleanup)
+        self.tmp_path = Path(self.tmp.name)
+        self.input_path = self.tmp_path / "libro.epub"
+        _make_epub(self.input_path)
+        self.output_path = self.tmp_path / "libro_es.epub"
+
+    def _run(self, config, *, fake_google=None, engine=None, budget=1.0,
+             credentials=None, stop_event=None):
+        logger = []
+        google_calls = []
+        engine_holder = {}
+        target_engine = engine or FakeEngine
+
+        def factory(client, model_id, source_language):
+            instance = target_engine(model_id)
+            engine_holder["engine"] = instance
+            return instance
+
+        google = fake_google or fake_google_factory(google_calls)
+        creds = (
+            credentials
+            if credentials is not None
+            else {"deepseek": "sk-prueba-NO-REAL-1234"}
+        )
+        with mock.patch.object(
+            pipeline, "translate_text_to_spanish", side_effect=google
+        ):
+            outcome = pipeline.run_light_novel_translation(
+                str(self.input_path),
+                str(self.output_path),
+                config,
+                provider_credentials=creds,
+                max_budget_usd=budget,
+                source_language="Japanese",
+                logger=logger.append,
+                ai_engine_factory=factory,
+                stop_event=stop_event,
+            )
+        return outcome, logger, google_calls, engine_holder
+
+    def test_google_100_traduce_todo_sin_ia(self):
+        config = resolve_preset("google_100", [])
+        outcome, logs, google_calls, engine_holder = self._run(config)
+        self.assertEqual(outcome.status, STATUS_DONE)
+        self.assertEqual(outcome.failed, 0)
+        self.assertTrue(self.output_path.is_file())
+        validate_epub_file(str(self.output_path))
+        self.assertTrue(google_calls)
+        self.assertEqual(engine_holder, {})
+        self.assertGreater(len(google_calls), 1)  # cuerpo y metadatos
+        self.assertTrue(any("Uso real de IA: 0 llamadas" in line for line in logs))
+        from src.light_novel_epub import extract_light_novel
+
+        output_book = extract_light_novel(str(self.output_path))
+        self.assertEqual(output_book.title, "Traducción 1")
+        self.assertEqual(
+            [entry.source_title for entry in output_book.toc_entries],
+            ["Traducción 2", "Traducción 3"],
+        )
+        self.assertEqual(output_book.language, "es")
+        self.assertTrue(all(segment.source_text.startswith("Traducción") for segment in output_book.segments))
+
+    def test_ai_balanced_does_not_call_google_and_applies_reviews(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        def must_not_call_google(*args, **kwargs):
+            raise AssertionError("100% IA no debe llamar a Google")
+
+        outcome, logs, google_calls, engine_holder = self._run(
+            config, fake_google=must_not_call_google
+        )
+        self.assertEqual(outcome.status, STATUS_DONE)
+        self.assertTrue(self.output_path.is_file())
+        self.assertEqual(google_calls, [])
+        self.assertGreater(outcome.report.calls, 0)
+        self.assertGreater(outcome.report.total_usd, 0.0)
+        self.assertIn("analysis", outcome.report.by_function_usd)
+        from src.light_novel_epub import extract_light_novel
+
+        output_book = extract_light_novel(str(self.output_path))
+        self.assertEqual(output_book.title, "Título traducido")
+        self.assertEqual(output_book.segments[0].source_text, "QA corregido.")
+        # El QA final reemplaza la corrección previa de nombres.
+        self.assertTrue(any("Uso real de IA" in line for line in logs))
+
+    def test_hybrid_economy_falls_back_to_google_for_voice(self):
+        config = resolve_preset(
+            "hybrid_economy", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        engine_calls = []
+        google_calls = []
+
+        class FailingVoiceEngine(FakeEngine):
+            def translate(self, segments, **kwargs):
+                engine_calls.append("translate")
+                really = FakeEngine(self.model_id, fail_translate=True)
+                return really.translate(segments, **kwargs)
+
+        outcome, logs, _unused, _ = self._run(
+            config,
+            fake_google=fake_google_factory(google_calls),
+            engine=FailingVoiceEngine,
+        )
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
+        self.assertTrue(self.output_path.is_file())
+        self.assertTrue(any("respaldo" in line.lower() for line in logs))
+        self.assertTrue(google_calls)
+
+    def test_image_node_is_preserved_and_reported_partial(self):
+        image_input = self.tmp_path / "con_imagen.epub"
+        image_output = self.tmp_path / "con_imagen_es.epub"
+        _make_epub_with_inline_image(image_input)
+        config = resolve_preset("google_100", [])
+        with mock.patch.object(
+            pipeline, "translate_text_to_spanish", side_effect=fake_google_factory()
+        ):
+            outcome = pipeline.run_light_novel_translation(
+                str(image_input),
+                str(image_output),
+                config,
+                provider_credentials={},
+                max_budget_usd=1.0,
+                source_language="Japanese",
+                logger=lambda message: None,
+            )
+        self.assertEqual(outcome.status, STATUS_PARTIAL)
+        self.assertEqual(outcome.failed, 1)
+        self.assertTrue(image_output.is_file())
+        self.assertTrue(
+            any("elementos no textuales" in warning for warning in outcome.warnings)
+        )
+
+    def test_ai_no_translate_cannot_skip_translatable_segments(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        class NoTranslateEngine(FakeEngine):
+            def classify(self, segments, *, analysis=None, max_tokens=2048):
+                return self._result(
+                    {seg.id: "no_translate" for seg in segments}, "classification"
+                )
+
+        outcome, logs, google_calls, _ = self._run(
+            config, engine=NoTranslateEngine
+        )
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
+        # Los 5 segmentos del EPUB (incluidos los dos encabezados) se traducen;
+        # la IA no puede saltarse texto traducible con 'no_translate'.
+        self.assertEqual(outcome.total, 5)
+        self.assertEqual(outcome.failed, 0)
+        from src.light_novel_epub import extract_light_novel
+
+        output_book = extract_light_novel(str(self.output_path))
+        self.assertTrue(all(seg.source_text.startswith("QA") or seg.source_text.startswith("Hola") or seg.source_text.startswith("Nombre") for seg in output_book.segments))
+
+    def test_ai_failure_without_fallback_does_not_use_google(self):
+        config = resolve_preset(
+            "ai_economy", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        class FailingTranslateEngine(FakeEngine):
+            def translate(self, segments, **kwargs):
+                raise RuntimeError("fallo simulado de traducción IA")
+
+        def must_not_call_google(*args, **kwargs):
+            raise AssertionError("El fallback es none; no debe llamar a Google")
+
+        outcome, logs, google_calls, _ = self._run(
+            config, fake_google=must_not_call_google, engine=FailingTranslateEngine
+        )
+        self.assertEqual(outcome.status, STATUS_FAILED)
+        self.assertFalse(self.output_path.exists())
+        self.assertEqual(google_calls, [])
+        self.assertTrue(outcome.error)
+
+    def test_missing_provider_key_fails_before_extracting(self):
+        config = resolve_preset(
+            "hybrid_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+        outcome, logs, google_calls, engine_holder = self._run(
+            config, credentials={}, budget=1.0
+        )
+        self.assertEqual(outcome.status, STATUS_FAILED)
+        self.assertIn("API key", outcome.error)
+        self.assertFalse(self.output_path.exists())
+        self.assertEqual(google_calls, [])
+
+    def test_initial_estimate_over_budget_blocks_execution(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+        outcome, logs, google_calls, engine_holder = self._run(config, budget=0.0)
+        self.assertEqual(outcome.status, STATUS_FAILED)
+        self.assertIn("presupuesto", outcome.error)
+        self.assertFalse(self.output_path.exists())
+        self.assertEqual(google_calls, [])
+        self.assertGreater(outcome.report.estimated_usd, 0.0)
+
+    def test_actual_cost_over_budget_aborts(self):
+        config = resolve_preset(
+            "hybrid_economy", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        class ExpensiveEngine(FakeEngine):
+            def __init__(self, model_id, **kwargs):
+                super().__init__(
+                    model_id,
+                    usage=Usage(input_tokens=2_000_000, output_tokens=500_000),
+                )
+
+        # Estimado pequeño, pero el uso real del primer análisis supera el tope.
+        outcome, logs, google_calls, _ = self._run(
+            config, engine=ExpensiveEngine, budget=0.05
+        )
+        self.assertEqual(outcome.status, STATUS_FAILED)
+        self.assertIn("costo real", outcome.error)
+        self.assertFalse(self.output_path.exists())
+        self.assertGreater(outcome.report.total_usd, 0.05)
+
+    def test_fallback_none_auxiliary_failures_mark_partial_degraded(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        def must_not_call_google(*args, **kwargs):
+            raise AssertionError("100% IA no debe llamar a Google")
+
+        for function in (
+            "analyze",
+            "classify",
+            "summarize_context",
+            "review_names",
+            "review_qa",
+            "translate_metadata",
+        ):
+            with self.subTest(function=function):
+                if self.output_path.exists():
+                    self.output_path.unlink()
+                with mock.patch.object(
+                    FakeEngine, function, side_effect=RuntimeError("fallo simulado")
+                ):
+                    outcome, _logs, _unused, _ = self._run(
+                        config, fake_google=must_not_call_google
+                    )
+                self.assertEqual(outcome.status, STATUS_PARTIAL, function)
+                self.assertTrue(self.output_path.is_file(), function)
+                self.assertIn("degradado", outcome.error or "", function)
+                self.assertTrue(outcome.warnings, function)
+
+    def test_classification_fallback_rules_does_not_degrade(self):
+        config = resolve_preset(
+            "hybrid_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+        with mock.patch.object(
+            FakeEngine, "classify", side_effect=RuntimeError("fallo simulado")
+        ):
+            outcome, logs, _unused, _ = self._run(config)
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
+        self.assertTrue(self.output_path.is_file())
+        self.assertFalse(outcome.error)
+        self.assertTrue(
+            any("categorías por reglas" in warning for warning in outcome.warnings)
+        )
+
+    def test_translation_failure_without_fallback_keeps_partial_policy(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        class FailFirstTranslateEngine(FakeEngine):
+            def __init__(self, model_id, **kwargs):
+                super().__init__(model_id, **kwargs)
+                self.translate_calls = 0
+
+            def translate(self, segments, **kwargs):
+                self.translate_calls += 1
+                if self.translate_calls == 1:
+                    raise RuntimeError("fallo simulado de traducción IA")
+                return super().translate(segments, **kwargs)
+
+        def must_not_call_google(*args, **kwargs):
+            raise AssertionError("fallback none no debe llamar a Google")
+
+        with mock.patch.object(pipeline, "TRANSLATION_BATCH_CHARS", 8):
+            outcome, logs, _unused, _ = self._run(
+                config,
+                engine=FailFirstTranslateEngine,
+                fake_google=must_not_call_google,
+            )
+        self.assertEqual(outcome.status, STATUS_PARTIAL, outcome.error)
+        self.assertGreaterEqual(outcome.failed, 1)
+        self.assertTrue(self.output_path.is_file())
+        self.assertTrue(
+            any("no tiene respaldo" in warning for warning in outcome.warnings)
+        )
+
+    def test_usage_accounting_success_and_failure_exact(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        def must_not_call_google(*args, **kwargs):
+            raise AssertionError("100% IA no debe llamar a Google")
+
+        outcome, _logs, _unused, holders = self._run(
+            config,
+            engine=CumulativeFailClassifyEngine,
+            fake_google=must_not_call_google,
+        )
+        engine = holders["engine"]
+        self.assertEqual(outcome.status, STATUS_PARTIAL, outcome.error)
+        self.assertTrue(self.output_path.is_file())
+        self.assertEqual(outcome.report.calls, len(engine._all_usages))
+        self.assertEqual(outcome.report.input_tokens, len(engine._all_usages) * 100)
+        self.assertEqual(outcome.report.output_tokens, len(engine._all_usages) * 50)
+        self.assertIn("classification", outcome.report.by_function_usd)
+
+    def test_protected_ancestor_inner_paragraph_translated_and_image_preserved(self):
+        protected_input = self.tmp_path / "protegido.epub"
+        protected_output = self.tmp_path / "protegido_es.epub"
+        _make_epub_with_protected_ancestor(protected_input)
+        config = resolve_preset("google_100", [])
+        with mock.patch.object(
+            pipeline, "translate_text_to_spanish", side_effect=fake_google_factory()
+        ):
+            outcome = pipeline.run_light_novel_translation(
+                str(protected_input),
+                str(protected_output),
+                config,
+                provider_credentials={},
+                max_budget_usd=1.0,
+                source_language="Japanese",
+                logger=lambda message: None,
+            )
+        self.assertEqual(outcome.status, STATUS_PARTIAL, outcome.error)
+        self.assertTrue(protected_output.is_file())
+        self.assertEqual(outcome.failed, 2)  # blockquote y li protegidos
+        with zipfile.ZipFile(protected_output) as zf:
+            self.assertTrue(
+                any(name.endswith("images/gaiji.png") for name in zf.namelist())
+            )
+        from src.light_novel_epub import extract_light_novel
+
+        output_book = extract_light_novel(str(protected_output))
+        texts = [segment.source_text for segment in output_book.segments]
+        # Los <p> interiores se tradujeron aunque su ancestro tenga una imagen.
+        self.assertTrue(any("Traducción" in text for text in texts))
+
+    def test_failed_ai_parse_usage_is_accounted(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        def must_not_call_google(*args, **kwargs):
+            raise AssertionError("100% IA no debe llamar a Google")
+
+        outcome, _logs, _unused, _ = self._run(
+            config,
+            engine=RealAnalysisFailEngine,
+            budget=10.0,
+            fake_google=must_not_call_google,
+        )
+        self.assertEqual(outcome.status, STATUS_PARTIAL, outcome.error)
+        self.assertTrue(self.output_path.is_file())
+        self.assertGreaterEqual(outcome.report.input_tokens, 1_000_000)
+        self.assertGreaterEqual(outcome.report.by_function_calls.get("analysis", 0), 1)
+        self.assertIn("analysis", outcome.report.by_function_usd)
+        self.assertTrue(
+            any("análisis" in warning.lower() for warning in outcome.warnings)
+        )
+
+    def test_failed_ai_parse_usage_can_exceed_budget(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        def must_not_call_google(*args, **kwargs):
+            raise AssertionError("100% IA no debe llamar a Google")
+
+        outcome, _logs, _unused, _ = self._run(
+            config,
+            engine=RealAnalysisFailEngine,
+            budget=0.05,
+            fake_google=must_not_call_google,
+        )
+        self.assertEqual(outcome.status, STATUS_FAILED)
+        self.assertIn("costo real", outcome.error or "")
+        self.assertFalse(self.output_path.exists())
+        self.assertGreaterEqual(outcome.report.input_tokens, 1_000_000)
+
+    def test_name_review_findings_are_refreshed_after_ai_correction(self):
+        class NameFixingEngine(FakeEngine):
+            def analyze(self, book_text, *, title="", max_tokens=2048):
+                return self._result(
+                    AnalysisResult(
+                        glossary=[{"source": "第一章", "target": "Capítulo uno"}]
+                    ),
+                    "analysis",
+                )
+
+            def review_names(self, segments, *, analysis=None, max_tokens=4096):
+                return self._result(
+                    {segments[0].id: "Capítulo uno"} if segments else {},
+                    "name_review",
+                )
+
+            def review_qa(self, segments, *, analysis=None, max_tokens=4096):
+                return self._result({}, "qa")
+
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+        outcome, _logs, _unused, _ = self._run(config, engine=NameFixingEngine)
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
+        self.assertFalse(
+            [
+                finding
+                for finding in outcome.findings
+                if finding.get("function") == "name_review"
+            ]
+        )
+        from src.light_novel_epub import extract_light_novel
+
+        output_book = extract_light_novel(str(self.output_path))
+        self.assertEqual(output_book.segments[0].source_text, "Capítulo uno")
+
+    def test_nested_translatable_tags_are_not_duplicated_or_failed(self):
+        nested_input = self.tmp_path / "anidado.epub"
+        nested_output = self.tmp_path / "anidado_es.epub"
+        _make_epub_with_nested_tags(nested_input)
+        from src.light_novel_epub import extract_light_novel
+
+        prepared = extract_light_novel(str(nested_input))
+        sources = [segment.source_text for segment in prepared.segments]
+        self.assertEqual(len(sources), len(set(sources)))
+        self.assertIn("Cita interior.", sources)
+        self.assertIn("Elemento con párrafo.", sources)
+        config = resolve_preset("google_100", [])
+        with mock.patch.object(
+            pipeline, "translate_text_to_spanish", side_effect=fake_google_factory()
+        ):
+            outcome = pipeline.run_light_novel_translation(
+                str(nested_input),
+                str(nested_output),
+                config,
+                provider_credentials={},
+                max_budget_usd=1.0,
+                source_language="Japanese",
+                logger=lambda message: None,
+            )
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
+        self.assertEqual(outcome.failed, 0)
+        self.assertTrue(nested_output.is_file())
+
+    def test_credentials_are_redacted_in_pipeline_messages(self):
+        config = resolve_preset(
+            "ai_economy", ["deepseek"], preferred_provider="deepseek"
+        )
+        secret = "sk-prueba-secreta-9876"
+
+        class SecretFailEngine(FakeEngine):
+            def translate(self, segments, **kwargs):
+                raise RuntimeError(f"fallo simulado con {secret}")
+
+        def must_not_call_google(*args, **kwargs):
+            raise AssertionError("100% IA no debe llamar a Google")
+
+        outcome, logs, _unused, _ = self._run(
+            config,
+            engine=SecretFailEngine,
+            credentials={"deepseek": secret},
+            fake_google=must_not_call_google,
+        )
+        combined = "\n".join([outcome.error or ""] + outcome.warnings + logs)
+        self.assertNotIn(secret, combined)
+        self.assertIn("***", combined)
+        self.assertFalse(self.output_path.exists())
+
+    def test_metadata_ai_fallback_google_translates_title_and_toc(self):
+        config = resolve_preset(
+            "hybrid_quality", ["deepseek"], preferred_provider="deepseek"
+        )
+        with mock.patch.object(
+            FakeEngine,
+            "translate_metadata",
+            side_effect=RuntimeError("fallo simulado de metadatos"),
+        ):
+            outcome, logs, _unused, _ = self._run(config)
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
+        self.assertTrue(self.output_path.is_file())
+        from src.light_novel_epub import extract_light_novel
+
+        output_book = extract_light_novel(str(self.output_path))
+        self.assertEqual(output_book.title, "Traducción 1")
+        self.assertTrue(any("Google como respaldo" in line for line in logs))
+
+    def test_metadata_ai_fallback_keep_preserves_original(self):
+        base = resolve_preset(
+            "hybrid_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+        config = base.with_function(
+            "metadata",
+            FunctionSetting(method="ai", model_id="deepseek-flash", fallback="keep"),
+        )
+        with mock.patch.object(
+            FakeEngine,
+            "translate_metadata",
+            side_effect=RuntimeError("fallo simulado de metadatos"),
+        ):
+            outcome, logs, _unused, _ = self._run(config)
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
+        self.assertTrue(self.output_path.is_file())
+        from src.light_novel_epub import extract_light_novel
+
+        output_book = extract_light_novel(str(self.output_path))
+        self.assertEqual(output_book.title, "第一章")
+        self.assertEqual(output_book.language, "es")
+
+    def test_cancel_during_translation_preserves_existing_output(self):
+        config = resolve_preset("google_100", [])
+        self.output_path.write_bytes(b"EPUB-ANTERIOR")
+        stop = threading.Event()
+
+        def google_and_cancel(texts, *args, **kwargs):
+            stop_event = kwargs.get("stop_event")
+            if stop_event is not None:
+                stop_event.set()
+            return [f"Traducción {i + 1}" for i in range(len(texts))]
+
+        with mock.patch.object(
+            pipeline, "translate_text_to_spanish", side_effect=google_and_cancel
+        ):
+            outcome = pipeline.run_light_novel_translation(
+                str(self.input_path),
+                str(self.output_path),
+                config,
+                provider_credentials={},
+                max_budget_usd=1.0,
+                source_language="Japanese",
+                logger=lambda message: None,
+                stop_event=stop,
+            )
+        self.assertEqual(outcome.status, STATUS_CANCELLED)
+        self.assertEqual(self.output_path.read_bytes(), b"EPUB-ANTERIOR")
+
+    def test_cancel_before_start_does_not_touch_output(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+        stop = threading.Event()
+        stop.set()
+        outcome, logs, google_calls, engine_holder = self._run(
+            config, stop_event=stop
+        )
+        self.assertEqual(outcome.status, STATUS_CANCELLED)
+        self.assertFalse(self.output_path.exists())
+        self.assertEqual(engine_holder, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

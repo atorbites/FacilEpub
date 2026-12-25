@@ -78,8 +78,10 @@ METHOD_LABELS: Dict[str, str] = {
     "rules_ai_full": "Reglas + IA (completo)",
 }
 
-# Si una función con IA falla tras los reintentos, qué respaldo admite. El
-# usuario puede cambiar el respaldo por función en un preset personalizado.
+# Si una función con IA falla, qué respaldo admite. El usuario puede cambiar
+# el respaldo por función en un preset personalizado. "none" significa no usar
+# otro método/proveedor; las funciones auxiliares pueden continuar degradadas y
+# la salida puede quedar parcial.
 ALLOWED_FALLBACKS: Dict[str, Tuple[str, ...]] = {
     "analysis": ("none",),
     "classification": ("none", "rules"),
@@ -92,7 +94,7 @@ ALLOWED_FALLBACKS: Dict[str, Tuple[str, ...]] = {
 }
 
 FALLBACK_LABELS: Dict[str, str] = {
-    "none": "Detener / sin respaldo",
+    "none": "Sin respaldo (continuar degradado)",
     "google": "Usar Google",
     "rules": "Usar reglas",
     "keep": "Conservar original",

@@ -2,7 +2,7 @@ from PySide6.QtWidgets import (
     QApplication, QWidget, QMainWindow, QFileDialog, QPushButton, QLabel,
     QVBoxLayout, QHBoxLayout, QTextEdit, QProgressBar, QCheckBox,
     QSplitter, QTextBrowser, QMessageBox, QAbstractItemView, QComboBox,
-    QTreeWidget, QTreeWidgetItem, QSpinBox
+    QTreeWidget, QTreeWidgetItem, QSpinBox, QDialog
 )
 from PySide6.QtCore import Qt, QObject, Signal
 from PySide6.QtGui import QIcon, QColor
@@ -167,6 +167,62 @@ _LANGUAGE_NAMES = {
 
 def _map_language_code(lang_code: str) -> str:
     return _LANGUAGE_NAMES.get(lang_code, lang_code.upper())
+
+
+# Nombres canónicos (en inglés) para prompts, Google y QA. langdetect se
+# muestra en la GUI con etiquetas como "日本語 (JA)"; el pipeline necesita un
+# nombre de idioma que Google y los prompts entiendan.
+_CANONICAL_LANGUAGE_NAMES = {
+    "en": "English",
+    "es": "Spanish",
+    "ja": "Japanese",
+    "zh": "Chinese",
+    "zh-cn": "Chinese",
+    "zh-tw": "Chinese",
+    "fr": "French",
+    "de": "German",
+    "it": "Italian",
+    "pt": "Portuguese",
+    "ru": "Russian",
+    "ko": "Korean",
+    "ar": "Arabic",
+    "nl": "Dutch",
+    "pl": "Polish",
+    "sv": "Swedish",
+    "tr": "Turkish",
+    "vi": "Vietnamese",
+    "th": "Thai",
+    "id": "Indonesian",
+    "hi": "Hindi",
+    "uk": "Ukrainian",
+    "cs": "Czech",
+    "ro": "Romanian",
+    "el": "Greek",
+    "he": "Hebrew",
+    "da": "Danish",
+    "fi": "Finnish",
+    "no": "Norwegian",
+}
+
+
+def _canonical_language_name(value) -> str:
+    """Convierte etiquetas de la GUI ('日本語 (JA)', 'JA', etc.) a inglés."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    for code, label in _LANGUAGE_NAMES.items():
+        if text == label:
+            return _CANONICAL_LANGUAGE_NAMES.get(code, text.split(" (")[0].strip())
+    match = re.search(r"\(([A-Za-z][A-Za-z-]{1,})\)\s*$", text)
+    if match:
+        code = match.group(1).strip().lower()
+        if code in _CANONICAL_LANGUAGE_NAMES:
+            return _CANONICAL_LANGUAGE_NAMES[code]
+        return text.split(" (")[0].strip() or text
+    lowered = text.lower()
+    if lowered in _CANONICAL_LANGUAGE_NAMES:
+        return _CANONICAL_LANGUAGE_NAMES[lowered]
+    return text
 
 
 def _detect_language_code(sample: str) -> str:
@@ -355,6 +411,14 @@ class TranslatorWorker(threading.Thread):
         self.options = options
         self.signals = signals
         self._stop_event = threading.Event()
+        # Presupuesto compartido por todo el lote en modo novela ligera.
+        ln_options = options.get('light_novel') if isinstance(options, dict) else None
+        self._ln_budget_total = None
+        self._ln_spent = 0.0
+        if isinstance(ln_options, dict):
+            budget = ln_options.get('max_budget_usd')
+            if isinstance(budget, (int, float)) and not isinstance(budget, bool):
+                self._ln_budget_total = float(budget)
 
     def cancel(self):
         self._stop_event.set()
@@ -428,6 +492,18 @@ class TranslatorWorker(threading.Thread):
                     error=f"Tipo de archivo no soportado: {ext or '(sin extensión)'}",
                 )
 
+            light_novel_options = (
+                self.options.get('light_novel')
+                if isinstance(self.options, dict)
+                else None
+            )
+            if ext == '.pdf' and light_novel_options:
+                return FileResult(
+                    input_path=file,
+                    status=STATUS_FAILED,
+                    error="El modo novela ligera solo procesa archivos EPUB.",
+                )
+
             first_dir = uniq_out_paths[0]
             first_dir.mkdir(parents=True, exist_ok=True)
             first_out_path = first_dir / output_filename
@@ -460,17 +536,57 @@ class TranslatorWorker(threading.Thread):
                     except Exception:
                         pass
 
-                outcome = translate_epub(
-                    str(input_path),
-                    str(first_out_path),
-                    logger=logger,
-                    progress_callback=epub_progress_cb,
-                    thread_status_callback=thread_status_cb,
-                    stop_event=self._stop_event,
-                    model=model,
-                    source_language=source_language,
-                    max_workers=self.options.get('max_workers'),
-                )
+                if isinstance(light_novel_options, dict):
+                    from .light_novel_pipeline import run_light_novel_translation
+
+                    remaining_budget = None
+                    if self._ln_budget_total is not None:
+                        remaining_budget = max(
+                            0.0, self._ln_budget_total - self._ln_spent
+                        )
+
+                    def ln_progress_cb(percent):
+                        try:
+                            self.signals.progress.emit(
+                                {'index': idx - 1, 'percent': int(percent)}
+                            )
+                        except Exception:
+                            pass
+
+                    outcome = run_light_novel_translation(
+                        str(input_path),
+                        str(first_out_path),
+                        light_novel_options['config'],
+                        provider_credentials=light_novel_options.get(
+                            'provider_credentials', {}
+                        ),
+                        provider_base_urls=light_novel_options.get(
+                            'provider_base_urls', {}
+                        ),
+                        max_budget_usd=remaining_budget,
+                        source_language=source_language,
+                        logger=logger,
+                        progress_callback=ln_progress_cb,
+                        thread_status_callback=thread_status_cb,
+                        stop_event=self._stop_event,
+                        google_rate_delay=self.options.get('google_rate_delay'),
+                        max_workers=self.options.get('max_workers'),
+                    )
+                    report = getattr(outcome, 'report', None)
+                    spent = float(getattr(report, 'total_usd', 0.0) or 0.0)
+                    self._ln_spent += spent
+                else:
+                    outcome = translate_epub(
+                        str(input_path),
+                        str(first_out_path),
+                        logger=logger,
+                        progress_callback=epub_progress_cb,
+                        thread_status_callback=thread_status_cb,
+                        stop_event=self._stop_event,
+                        model=model,
+                        source_language=source_language,
+                        max_workers=self.options.get('max_workers'),
+                    )
                 base_status = outcome.status
                 error = outcome.error
                 total = outcome.total
@@ -823,6 +939,9 @@ class App(QMainWindow):
         # de proveedores de IA. Se inicializa antes de load_preferences().
         self.secret_store = secret_store if secret_store is not None else self._create_secret_store()
         self.ai_provider_settings = {}
+        self.light_novel_config = None
+        self.light_novel_preferred_provider = None
+        self.light_novel_budget_usd = None
         self._config_error_message = None
 
         central = QWidget()
@@ -942,6 +1061,16 @@ class App(QMainWindow):
         )
         self.ai_providers_btn.clicked.connect(self.open_ai_providers)
         left_layout.addWidget(self.ai_providers_btn)
+
+        # Configuración y traducción con el modo novela ligera (Hito 2).
+        self.light_novel_btn = QPushButton("Modo novela ligera…")
+        self.light_novel_btn.setEnabled(False)
+        self.light_novel_btn.setToolTip(
+            "Configurar presets, funciones y costo estimado, y traducir EPUB "
+            "con el modo novela ligera."
+        )
+        self.light_novel_btn.clicked.connect(self.open_light_novel)
+        left_layout.addWidget(self.light_novel_btn)
 
         # --- Ollama specific options (initially hidden) ---
         self.ollama_options_widget = QWidget()
@@ -1362,6 +1491,7 @@ class App(QMainWindow):
             self.read_epub_btn, self.model_combo, self.configure_model_btn,
             self.threads_spin, self.rate_delay_spin, self.out_same_chk,
             self.chk_remove_blank, self.doc_tree, self.ollama_options_widget,
+            self.light_novel_btn,
         ]
         for w in widgets:
             try:
@@ -1377,6 +1507,7 @@ class App(QMainWindow):
         if enabled:
             self.translate_btn.setEnabled(bool(self.file_paths))
             self.preview_btn.setEnabled(bool(self.file_paths))
+            self.light_novel_btn.setEnabled(bool(self.file_paths))
             if self.model_combo.currentText() == "Ollama":
                 self.threads_spin.setEnabled(False)
 
@@ -1778,6 +1909,7 @@ class App(QMainWindow):
         if self.file_paths:
             self.translate_btn.setEnabled(True)
             self.preview_btn.setEnabled(True)
+            self.light_novel_btn.setEnabled(True)
         if refresh:
             try:
                 self.refresh_doc_tree()
@@ -1797,6 +1929,7 @@ class App(QMainWindow):
         if not self.file_paths:
             self.translate_btn.setEnabled(False)
             self.preview_btn.setEnabled(False)
+            self.light_novel_btn.setEnabled(False)
         try:
             self.refresh_doc_tree()
         except Exception:
@@ -2405,6 +2538,190 @@ class App(QMainWindow):
                 "No se pudo guardar la configuración; revisa el archivo y sus permisos."
             )
 
+    def _collect_usable_ai_providers(self):
+        """Devuelve proveedores usables y credenciales solo en memoria.
+
+        Un proveedor es usable si tiene API key y, en Alibaba, si además tiene
+        Base URL configurada. Las claves nunca se registran ni se muestran.
+        """
+        usable = []
+        credentials = {}
+        base_urls = {}
+        if self.secret_store is None:
+            return usable, credentials, base_urls
+        settings = self.ai_provider_settings if isinstance(self.ai_provider_settings, dict) else {}
+        for provider in ("alibaba", "deepseek", "gemini"):
+            try:
+                key = self.secret_store.get(provider)
+            except Exception:
+                try:
+                    self.signals.log.emit(
+                        "No se pudo leer una API key del almacén cifrado; "
+                        "el proveedor correspondiente no estará disponible.",
+                        "red",
+                    )
+                except Exception:
+                    pass
+                continue
+            if not key:
+                continue
+            entry = settings.get(provider)
+            entry = entry if isinstance(entry, dict) else {}
+            base_url = entry.get('base_url')
+            if provider == "alibaba" and not base_url:
+                continue
+            usable.append(provider)
+            credentials[provider] = key
+            if base_url:
+                base_urls[provider] = base_url
+        return usable, credentials, base_urls
+
+    def _light_novel_source_language(self, path: str) -> str:
+        """Idioma detectado para el modo novela ligera (japonés por defecto)."""
+        key = self._analysis_key(path)
+        if key is not None:
+            with self._analysis_lock:
+                cached = self._analysis_cache.get(key)
+            if cached:
+                lang = cached.get('lang')
+                if lang not in (None, '', 'Error', 'No determinado', 'Desconocido'):
+                    canonical = _canonical_language_name(lang)
+                    if canonical:
+                        return canonical
+        return "Japanese"
+
+    def _light_novel_book_stats(self, files):
+        """Extrae estadísticas para el estimador; no traduce ni llama a APIs."""
+        from .light_novel_core import BookStats
+        from .light_novel_epub import book_stats as epub_book_stats, extract_light_novel
+
+        total_characters = 0
+        total_segments = 0
+        for path in files:
+            try:
+                epub = extract_light_novel(path)
+                stats = epub_book_stats(epub)
+                total_characters += max(0, int(stats.characters))
+                total_segments += max(0, int(stats.segments))
+            except Exception as exc:
+                detail = str(exc)
+                if len(detail) > 200:
+                    detail = detail[:200] + "…"
+                try:
+                    self.signals.log.emit(
+                        f"No se pudo analizar {Path(path).name} para estimar el modo "
+                        f"novela ligera: {detail}",
+                        "red",
+                    )
+                except Exception:
+                    pass
+        return BookStats(characters=total_characters, segments=total_segments)
+
+    def open_light_novel(self):
+        """Abre el diálogo del modo novela ligera y lanza el worker si se acepta."""
+        if getattr(self, 'current_worker', None) is not None:
+            QMessageBox.warning(
+                self, "FacilEpub",
+                "Ya hay una traducción en curso. Espera a que termine o cancélala.",
+            )
+            return
+        files = list(self.file_paths)
+        if not files:
+            QMessageBox.warning(self, "Aviso", "No hay archivos en la lista")
+            return
+        non_epub = [Path(f).name for f in files if Path(f).suffix.lower() != '.epub']
+        if non_epub:
+            QMessageBox.warning(
+                self,
+                "Modo novela ligera",
+                "Por ahora el modo novela ligera solo procesa archivos EPUB.\n"
+                "Quita de la lista los que no sean EPUB o usa 'Traducir' para ellos.\n\n"
+                + "\n".join(f"• {name}" for name in non_epub[:6]),
+            )
+            return
+
+        from .light_novel_dialog import LightNovelDialog
+
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            book_stats = self._light_novel_book_stats(files)
+            usable, credentials, base_urls = self._collect_usable_ai_providers()
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        dialog = LightNovelDialog(
+            self,
+            configured_providers=usable,
+            book_stats=book_stats,
+            saved_config=self.light_novel_config,
+            preferred_provider=self.light_novel_preferred_provider,
+            max_budget_usd=self.light_novel_budget_usd,
+        )
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        try:
+            selection = dialog.selection()
+        except Exception as exc:
+            detail = str(exc)
+            if len(detail) > 300:
+                detail = detail[:300] + "…"
+            QMessageBox.warning(
+                self, "Modo novela ligera", f"Configuración no válida:\n{detail}"
+            )
+            return
+
+        self.light_novel_config = selection.config.to_dict()
+        self.light_novel_preferred_provider = selection.preferred_provider
+        self.light_novel_budget_usd = (
+            float('inf')
+            if selection.max_budget_usd is None
+            else float(selection.max_budget_usd)
+        )
+        self.save_preferences()
+
+        custom_dirs = [w[1].text().strip() for w in self.custom_dirs_widgets]
+        custom_enabled = [w[0].isChecked() for w in self.custom_dirs_widgets]
+        source_langs = {p: self._light_novel_source_language(p) for p in files}
+        options = {
+            'model': 'Novela ligera',
+            'output_same': self.out_same_chk.isChecked(),
+            'output_custom_dirs': custom_dirs,
+            'output_custom_enabled': custom_enabled,
+            'source_languages': source_langs,
+            'max_workers': self.threads_spin.value(),
+            'google_rate_delay': (
+                self.rate_delay_spin.value() / 1000.0
+                if hasattr(self, 'rate_delay_spin')
+                else get_google_rate_delay()
+            ),
+            'light_novel': {
+                'config': selection.config,
+                'provider_credentials': credentials,
+                'provider_base_urls': base_urls,
+                'max_budget_usd': selection.max_budget_usd,
+            },
+        }
+
+        self._closing = False
+        self.progress.setVisible(True)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self._set_controls_enabled(False)
+        self.cancel_btn.setText("Cancelar")
+        self.cancel_btn.setEnabled(True)
+        self.file_progress_status = {
+            i: {'percent': 0, 'status': 'En espera'} for i in range(len(files))
+        }
+
+        self.signals.log.emit(
+            f"Modo novela ligera: preset {selection.config.preset_id} "
+            f"(estimado previo US${selection.estimate_usd:.6f}).",
+            "blue",
+        )
+        self.worker = TranslatorWorker(files, options, self.signals)
+        self.current_worker = self.worker
+        self.worker.start()
+
     def configure_model(self):
         """Configura URLs no secretas; las API keys van en Proveedores de IA."""
         dlg = QtWidgets.QDialog(self)
@@ -2493,6 +2810,27 @@ class App(QMainWindow):
         self.ai_provider_settings = self._sanitize_ai_provider_settings(
             data.get('ai_provider_settings', {})
         )
+        saved_ln_config = data.get('light_novel_config')
+        self.light_novel_config = saved_ln_config if isinstance(saved_ln_config, dict) else None
+        saved_pref = data.get('light_novel_preferred_provider')
+        if isinstance(saved_pref, str) and saved_pref.strip().lower() in (
+            "deepseek", "gemini", "alibaba",
+        ):
+            self.light_novel_preferred_provider = saved_pref.strip().lower()
+        else:
+            self.light_novel_preferred_provider = None
+        saved_budget = data.get('light_novel_budget_usd')
+        if saved_budget == 'unlimited':
+            # Infinity no es JSON estándar; se guarda con una marca explícita.
+            self.light_novel_budget_usd = float('inf')
+        elif (
+            isinstance(saved_budget, (int, float))
+            and not isinstance(saved_budget, bool)
+            and saved_budget >= 0
+        ):
+            self.light_novel_budget_usd = float(saved_budget)
+        else:
+            self.light_novel_budget_usd = None
 
         # La migración de secretos va primero y aislada de la carga de widgets:
         # un valor de preferencia inválido no debe dejar claves en texto plano.
@@ -2582,6 +2920,19 @@ class App(QMainWindow):
                 'remove_blank': self.chk_remove_blank.isChecked(),
                 'model_configs': self.model_configs,
                 'ai_provider_settings': self.ai_provider_settings,
+                'light_novel_config': (
+                    self.light_novel_config
+                    if isinstance(getattr(self, 'light_novel_config', None), dict)
+                    else None
+                ),
+                'light_novel_preferred_provider': getattr(
+                    self, 'light_novel_preferred_provider', None
+                ),
+                'light_novel_budget_usd': (
+                    'unlimited'
+                    if getattr(self, 'light_novel_budget_usd', None) == float('inf')
+                    else getattr(self, 'light_novel_budget_usd', None)
+                ),
                 'output_same': bool(getattr(self, 'out_same_chk', QCheckBox()).isChecked()),
                 'max_workers': self.threads_spin.value(),
                 'output_custom_dirs': [

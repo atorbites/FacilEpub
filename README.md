@@ -56,6 +56,7 @@ pip install -r requirements.txt
 - ✅ Interfaz gráfica moderna (PySide6)
 - ✅ Soporte **Ollama** (traducción local sin internet)
 - ✅ Proveedores de IA por API (DeepSeek, Gemini, Alibaba Cloud/Qwen) con claves cifradas
+- ✅ **Modo novela ligera**: presets 100% Google / híbridos / 100% IA, funciones por capa, fallback y estimador/presupuesto
 - ✅ Google Translate como alternativa en la nube
 - ✅ Detección automática de idioma
 - ✅ Contador de caracteres
@@ -103,7 +104,24 @@ La base del modo novela ligera incluye gestión de API keys desde la interfaz:
 - Alibaba requiere la **Base URL** del workspace (`https://ws-.../compatible-mode/v1`); el CSV la incluye.
 - Modelos en el catálogo inicial: `deepseek-flash`, `deepseek-v4-pro`, Gemini 2.5/3.1/3.5 Flash-Lite, Gemini 3.8 Flash, `qwen4-35b-a3b`, `qwen3.8-flash` y `qwen3.7-flash-2026-07-15`.
 
-> El Hito 1 deja lista esta base de claves/proveedores, los presets y el estimador de costos. El orquestador que aplica los presets al EPUB y la UI de selección de presets se incorporan en el Hito 2.
+> El Hito 1 deja lista esta base de claves/proveedores. El Hito 2 añade el modo novela ligera (ver abajo).
+
+### Modo novela ligera (Hito 2)
+
+Con uno o más EPUB en la lista, el botón **Modo novela ligera…** abre la configuración:
+
+- **Presets aprobados**: 100% Google, Híbrido económico/equilibrado/calidad, 100% IA económico/equilibrado/calidad y **Personalizado**. Los presets que requieren IA se deshabilitan si no hay proveedor usable; 100% Google siempre está disponible.
+- **Proveedor preferido** (Alibaba, DeepSeek o Gemini; solo los usables) y **tabla por función** (análisis, clasificación, voz, narración, revisión de nombres, QA, metadatos e índice, contexto): método, modelo y fallback por función. Editar una función pasa a Personalizado.
+- **Estimador** de costo total y desglose por función. **Presupuesto máximo** en USD (1.00 por defecto; también «Sin límite»). El gasto real de IA se calcula con el `usage` devuelto por la API y se controla durante la ejecución; si se supera el presupuesto, el archivo no se guarda.
+- El preset **100% IA** no usa Google en ningún caso. En híbridos, la voz puede caer a Google solo si su fallback es «Usar Google»; el fallback es personalizable por función. La opción **«Sin respaldo (continuar degradado)»** no sustituye la IA por otro proveedor: si falla una función auxiliar (análisis, clasificación, contexto, revisión, QA o metadatos), se registra una advertencia y el EPUB se marca como parcial/degradado. Si fallan segmentos de traducción sin fallback, quedan sin traducir; con menos del 50 % de fallos se guarda una salida parcial y con 50 % o más no se guarda. Los fallbacks configurados (Google, reglas o conservar) se aplican cuando corresponde.
+- Se ejecutan análisis de personajes/glosario, clasificación, traducción por métodos, revisión de nombres, QA, traducción de título/índice y contexto entre capítulos. El informe de uso real por función aparece en el panel de log.
+- La salida es `<nombre>_es.epub` (misma lógica de carpetas de salida que el modo clásico), escrita en temporal, validada y reemplazada atómicamente; cancelar no guarda el libro en curso.
+
+Limitaciones de esta fase:
+- Gemini está soportado en la UI y en el motor, pero las pruebas reales de este hito se hicieron con DeepSeek y Alibaba Cloud; Gemini requiere su API key.
+- No está aún «Probar un capítulo» ni la calibración fina del estimador (Hito 3).
+- El formato japonés (furigana, gaiji, CSS/vertical, visor) queda para el Hito 4. Por seguridad, los nodos que contienen imágenes inline se conservan sin traducir en lugar de perderlas; las lecturas `rt`/formato inline de nodos normales pueden perderse al traducirlos en esta fase.
+- La revisión de nombres y el QA por reglas son conservadores y pueden marcar avisos de falsos positivos; se ajustarán con el piloto.
 
 ---
 
