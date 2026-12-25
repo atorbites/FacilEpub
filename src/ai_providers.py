@@ -12,8 +12,9 @@ Proveedores soportados
 
 Comportamiento común
 --------------------
-* Sin streaming y sin reintentos automáticos: ``AIProviderError.retryable``
+* Sin streaming ni reintentos en el cliente: ``AIProviderError.retryable``
   indica si el fallo es potencialmente transitorio para que el llamador decida.
+  El orquestador de novela ligera aplica reintentos acotados.
 * Los errores HTTP usan el mensaje estructurado ``error.message`` de la
   respuesta (si existe), se sanean (se redacta la clave si apareciera), se
   colapsan espacios y se truncan. Nunca se incluyen cabeceras, la clave ni el

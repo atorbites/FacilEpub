@@ -523,6 +523,10 @@ class AppLightNovelIntegrationTests(unittest.TestCase):
         )
         # selection.max_budget_usd None significa "Sin límite".
         self.assertIsNone(light_options["max_budget_usd"])
+        self.assertEqual(
+            light_options["checkpoint_dir"],
+            str(app.data_dir / "checkpoints"),
+        )
         self.assertEqual(app.light_novel_budget_usd, float("inf"))
 
         config_path = self.tmp / ".facilepub_config.json"

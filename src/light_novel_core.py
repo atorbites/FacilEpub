@@ -666,8 +666,8 @@ ESTIMATOR_ASSUMPTIONS: Tuple[str, ...] = (
     "Clasificación/IA: 30 % del texto con reglas+IA o 100 % con IA, ~12 tokens de salida por segmento.",
     "Revisión de nombres: 20 % (reglas+IA) o 100 % (IA) del texto traducido.",
     "QA: 20 % (muestra) o 100 % (completo) del texto traducido; las reglas no tienen costo.",
-    "No incluye caché de proveedor, reintentos, fallbacks ni tokens de razonamiento; "
-    "es una estimación previa que se calibrará con el gasto real.",
+    "No incluye caché de proveedor, posibles reintentos, fallbacks ni tokens de "
+    "razonamiento; es una estimación previa que se calibrará con el gasto real.",
 )
 
 

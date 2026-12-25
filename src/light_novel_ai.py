@@ -545,7 +545,8 @@ class LightNovelAI:
         max_tokens: int,
     ) -> Tuple[str, UsageRecord]:
         # Los errores del proveedor (AIProviderError y subclases) se propagan
-        # sin capturar: el orquestador decide el fallback. No hay reintentos.
+        # sin capturar: el orquestador decide reintentos y fallback. Este motor
+        # no reintenta por sí mismo.
         response = self._client.chat(
             messages,
             self.model_id,

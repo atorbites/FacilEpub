@@ -2,9 +2,9 @@ from PySide6.QtWidgets import (
     QApplication, QWidget, QMainWindow, QFileDialog, QPushButton, QLabel,
     QVBoxLayout, QHBoxLayout, QTextEdit, QProgressBar, QCheckBox,
     QSplitter, QTextBrowser, QMessageBox, QAbstractItemView, QComboBox,
-    QTreeWidget, QTreeWidgetItem, QSpinBox, QDialog
+    QTreeWidget, QTreeWidgetItem, QSpinBox, QDialog, QSizePolicy, QHeaderView
 )
-from PySide6.QtCore import Qt, QObject, Signal
+from PySide6.QtCore import Qt, QObject, Signal, QSize
 from PySide6.QtGui import QIcon, QColor
 import html
 import random
@@ -62,6 +62,55 @@ from langdetect import detect, LangDetectException
 # abrirse, incluso con un script mínimo. Por eso usamos siempre el diálogo
 # propio de Qt, que no pasa por el shell de Windows.
 FILE_DIALOG_OPTIONS = QFileDialog.Option.DontUseNativeDialog
+
+
+class _ElidedLabel(QLabel):
+    """QLabel de una línea que elide el texto para no ensanchar el layout.
+
+    El nombre completo queda en el tooltip. El ancho mínimo es cero: los
+    nombres de archivo largos no deben forzar el ancho de la ventana ni de la
+    columna izquierda.
+    """
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(parent)
+        self._full_text = ""
+        self.setTextFormat(Qt.PlainText)
+        self.setWordWrap(False)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumWidth(0)
+        self.setText(text)
+
+    def setText(self, text: str) -> None:
+        self._full_text = str(text or "")
+        self.setToolTip(self._full_text)
+        self._apply_elision()
+
+    def fullText(self) -> str:
+        return self._full_text
+
+    def _apply_elision(self) -> None:
+        width = self.width()
+        if width <= 0:
+            super().setText("")
+            return
+        super().setText(
+            self.fontMetrics().elidedText(
+                self._full_text, Qt.TextElideMode.ElideMiddle, width
+            )
+        )
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_elision()
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        return QSize(min(hint.width(), 280), hint.height())
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        return QSize(0, hint.height())
 
 
 # ========== Utilidades de TOC y metadatos de EPUB ==========
@@ -577,6 +626,7 @@ class TranslatorWorker(threading.Thread):
                         stop_event=self._stop_event,
                         google_rate_delay=self.options.get('google_rate_delay'),
                         max_workers=self.options.get('max_workers'),
+                        checkpoint_dir=light_novel_options.get('checkpoint_dir'),
                     )
                     report = getattr(outcome, 'report', None)
                     spent = float(getattr(report, 'total_usd', 0.0) or 0.0)
@@ -969,7 +1019,7 @@ class App(QMainWindow):
         left_col = QWidget()
         left_layout = QVBoxLayout(left_col)
 
-        self.file_label = QLabel("No file selected")
+        self.file_label = _ElidedLabel("No file selected")
         left_layout.addWidget(self.file_label)
 
         # Buttons for batch selection
@@ -1216,8 +1266,17 @@ class App(QMainWindow):
         self.doc_tree.setHeaderLabels(['Archivo', 'Idioma | Caracteres', 'Progreso', 'Estado'])
         self.doc_tree.setColumnWidth(0, 240)
         self.doc_tree.setColumnWidth(1, 200)
+        self.doc_tree.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.doc_tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.doc_tree.setUniformRowHeights(False)
+        # Columnas: el nombre se elide dentro de su ancho; el estado ocupa el
+        # espacio restante sin que un nombre largo desplace la interfaz.
+        header = self.doc_tree.header()
+        header.setStretchLastSection(True)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         list_row.addWidget(self.doc_tree, stretch=1)
         list_row.addLayout(btn_col)
         right_layout.addLayout(list_row)
@@ -2025,6 +2084,7 @@ class App(QMainWindow):
                 parent_name = os.path.basename(parent_dir)
                 display_path = f"{parent_name}/\n{filename}"
                 item.setText(0, display_path)
+                item.setToolTip(0, path)
                 item.setText(3, 'En espera')
 
                 key = self._analysis_key(path)
@@ -2744,6 +2804,7 @@ class App(QMainWindow):
                 'provider_credentials': credentials,
                 'provider_base_urls': base_urls,
                 'max_budget_usd': selection.max_budget_usd,
+                'checkpoint_dir': str(self.data_dir / 'checkpoints'),
             },
         }
 

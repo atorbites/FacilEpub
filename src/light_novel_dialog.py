@@ -501,6 +501,9 @@ class LightNovelDialog(QDialog):
         if self._providers:
             notice_text = (
                 "La IA solo se ofrece en las funciones que la permiten. "
+                "Cada llamada IA reintenta automáticamente hasta 2 veces los "
+                "fallos transitorios antes de aplicar el respaldo; cada "
+                "reintento consume tokens y cuenta para el presupuesto. "
                 "«Igual que narración» en metadatos usa el método, modelo y "
                 "respaldo de narración; no admite valores propios."
             )
@@ -615,7 +618,7 @@ class LightNovelDialog(QDialog):
         layout.addWidget(self.estimate_breakdown_label)
 
         self.estimate_note_label = QLabel(
-            "Estimación orientativa sin caché de proveedor, reintentos, "
+            "Estimación orientativa sin caché de proveedor, posibles reintentos, "
             "fallbacks ni tokens de razonamiento. DeepSeek aplica tarifa "
             "peak/off-peak y Gemini 3.8 Flash tiene una promoción temporal; se "
             "usa la tarifa vigente. El gasto real puede variar."
@@ -1171,12 +1174,31 @@ class LightNovelDialog(QDialog):
             model_tip = "Modelo de IA que usará esta función."
             if len(ALLOWED_FALLBACKS[function]) > 1:
                 fallback_tip = (
-                    "Qué hacer si la IA falla (no hay reintentos automáticos). "
+                    "Qué hacer si la IA falla después de los reintentos "
+                    "automáticos (hasta 2 reintentos; cada uno consume tokens). "
                     "Si eliges «Sin respaldo», no se usará otro método ni "
                     "proveedor; se registrará una advertencia, la ejecución "
                     "puede continuar degradada y los segmentos afectados pueden "
                     "quedar sin traducir."
                 )
+                allowed = ALLOWED_FALLBACKS[function]
+                extras = []
+                if "google" in allowed:
+                    extras.append(
+                        "«Usar Google» pasa los segmentos afectados a Google "
+                        "(gratuito, sin IA)."
+                    )
+                if "rules" in allowed:
+                    extras.append(
+                        "«Usar reglas» aplica reglas deterministas locales "
+                        "(clasificación, glosario o QA), sin costo de API."
+                    )
+                if "keep" in allowed:
+                    extras.append(
+                        "«Conservar original» mantiene el título/índice original."
+                    )
+                if extras:
+                    fallback_tip += " " + " ".join(extras)
             else:
                 fallback_tip = (
                     "Esta función no admite otro respaldo: si la IA falla se "

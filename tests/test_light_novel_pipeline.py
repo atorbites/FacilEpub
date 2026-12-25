@@ -16,9 +16,9 @@ from unittest import mock
 from ebooklib import epub
 
 from src import light_novel_pipeline as pipeline
-from src.ai_providers import AIResponse, Usage
+from src.ai_providers import AIProviderError, AIResponse, Usage
 from src.epub_handler import validate_epub_file
-from src.light_novel_ai import LightNovelAI
+from src.light_novel_ai import LightNovelAI, LightNovelAIError
 from src.light_novel_core import FunctionSetting, resolve_preset
 from src.light_novel_models import (
     AIFunctionResult,
@@ -309,14 +309,18 @@ class PipelineTests(unittest.TestCase):
         self.output_path = self.tmp_path / "libro_es.epub"
 
     def _run(self, config, *, fake_google=None, engine=None, budget=1.0,
-             credentials=None, stop_event=None):
+             credentials=None, stop_event=None, checkpoint_dir=None,
+             engine_factory=None):
         logger = []
         google_calls = []
         engine_holder = {}
         target_engine = engine or FakeEngine
 
         def factory(client, model_id, source_language):
-            instance = target_engine(model_id)
+            if engine_factory is not None:
+                instance = engine_factory(model_id)
+            else:
+                instance = target_engine(model_id)
             engine_holder["engine"] = instance
             return instance
 
@@ -339,6 +343,7 @@ class PipelineTests(unittest.TestCase):
                 logger=logger.append,
                 ai_engine_factory=factory,
                 stop_event=stop_event,
+                checkpoint_dir=checkpoint_dir,
             )
         return outcome, logger, google_calls, engine_holder
 
@@ -823,6 +828,252 @@ class PipelineTests(unittest.TestCase):
         output_book = extract_light_novel(str(self.output_path))
         self.assertEqual(output_book.title, "第一章")
         self.assertEqual(output_book.language, "es")
+
+    def test_retry_recovers_transient_json_400_and_accounts_failed_attempt(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        class Flaky400Engine(FakeEngine):
+            def __init__(self, model_id):
+                super().__init__(model_id)
+                self._all_usages = []
+                self.translate_calls = 0
+
+            @property
+            def usages(self):
+                return list(self._all_usages)
+
+            def translate(self, segments, *, analysis=None, context="", max_tokens=4096):
+                self.translate_calls += 1
+                self._all_usages.append(
+                    UsageRecord(
+                        provider="deepseek",
+                        model=self.model_id,
+                        purpose="translation",
+                        usage=self.usage,
+                    )
+                )
+                if self.translate_calls == 1:
+                    raise AIProviderError(
+                        "Error de la API de Alibaba Cloud (Qwen) (HTTP 400 Bad Request): "
+                        "Model output became abnormal while generating a JSON response "
+                        "for response_format. Please retry the request.",
+                        status_code=400,
+                        retryable=False,
+                    )
+                return AIFunctionResult(
+                    {segment.id: "Hola mundo." for segment in segments}, []
+                )
+
+        with mock.patch.object(pipeline, "AI_RETRY_DELAY_SECONDS", 0):
+            outcome, logs, _google, engines = self._run(
+                config, engine=Flaky400Engine
+            )
+        engine = engines["engine"]
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
+        # Dos lotes (dos capítulos): el primero falla una vez y se reintenta;
+        # el segundo completa. El intento fallido también consume tokens.
+        self.assertEqual(engine.translate_calls, 3)
+        self.assertEqual(outcome.report.by_function_calls.get("voice"), 3)
+        self.assertTrue(any("reintentando" in line for line in logs))
+        self.assertFalse(
+            any("no tiene respaldo" in warning for warning in outcome.warnings)
+        )
+
+    def test_retry_recovers_contract_error_missing_id(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        class MissingIdOnceEngine(FakeEngine):
+            translate_calls = 0
+
+            def translate(self, segments, *, analysis=None, context="", max_tokens=4096):
+                type(self).translate_calls += 1
+                if type(self).translate_calls == 1:
+                    raise LightNovelAIError(
+                        "La respuesta de la IA para 'translation' contiene el id 999, "
+                        "que no se recibió."
+                    )
+                return super().translate(
+                    segments,
+                    analysis=analysis,
+                    context=context,
+                    max_tokens=max_tokens,
+                )
+
+        with mock.patch.object(pipeline, "AI_RETRY_DELAY_SECONDS", 0):
+            outcome, logs, _google, _engines = self._run(
+                config, engine=MissingIdOnceEngine
+            )
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
+        self.assertEqual(MissingIdOnceEngine.translate_calls, 3)
+        self.assertTrue(any("reintentando" in line for line in logs))
+
+    def test_retry_exhaustion_uses_three_attempts_then_warns(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        class Always400Engine(FakeEngine):
+            translate_calls = 0
+
+            def translate(self, segments, *, analysis=None, context="", max_tokens=4096):
+                type(self).translate_calls += 1
+                raise AIProviderError(
+                    "HTTP 400 Bad Request: Model output became abnormal while "
+                    "generating a JSON response for response_format.",
+                    status_code=400,
+                    retryable=False,
+                )
+
+        with mock.patch.object(pipeline, "AI_RETRY_DELAY_SECONDS", 0):
+            outcome, logs, _google, _engines = self._run(
+                config, engine=Always400Engine
+            )
+        self.assertEqual(Always400Engine.translate_calls, 6)
+        self.assertEqual(outcome.status, STATUS_FAILED)
+        self.assertTrue(any("no tiene respaldo" in warning for warning in outcome.warnings))
+        self.assertTrue(any("intento 2/3" in line for line in logs))
+        self.assertFalse(self.output_path.exists())
+
+    def test_non_retryable_provider_error_is_not_retried(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        class Always401Engine(FakeEngine):
+            translate_calls = 0
+
+            def translate(self, segments, *, analysis=None, context="", max_tokens=4096):
+                type(self).translate_calls += 1
+                raise AIProviderError(
+                    "HTTP 401 Unauthorized", status_code=401, retryable=False
+                )
+
+        with mock.patch.object(pipeline, "AI_RETRY_DELAY_SECONDS", 0):
+            outcome, logs, _google, _engines = self._run(
+                config, engine=Always401Engine
+            )
+        # Dos lotes, un solo intento por lote: el 401 no es transitorio.
+        self.assertEqual(Always401Engine.translate_calls, 2)
+        self.assertEqual(outcome.status, STATUS_FAILED)
+        self.assertFalse(any("reintentando" in line for line in logs))
+
+    def test_checkpoint_not_reused_when_config_changes(self):
+        config_a = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+        config_b = resolve_preset(
+            "ai_quality", ["deepseek"], preferred_provider="deepseek"
+        )
+        checkpoint_dir = self.tmp_path / "checkpoints"
+
+        with mock.patch.object(
+            pipeline,
+            "write_light_novel_epub",
+            side_effect=IOError("disco lleno"),
+        ):
+            first, _logs, _google, _engines = self._run(
+                config_a, checkpoint_dir=str(checkpoint_dir)
+            )
+        self.assertEqual(first.status, STATUS_FAILED)
+        old_checkpoints = list(checkpoint_dir.glob("*.json"))
+        self.assertEqual(len(old_checkpoints), 1)
+
+        second, second_logs, _google, engines = self._run(
+            config_b, checkpoint_dir=str(checkpoint_dir)
+        )
+        self.assertEqual(second.status, STATUS_DONE, second.error)
+        self.assertTrue(self.output_path.is_file())
+        self.assertNotIn("Checkpoint recuperado", "\n".join(second_logs))
+        self.assertNotEqual(engines, {})
+        # El checkpoint de la configuración anterior no se mezcla ni se borra.
+        self.assertTrue(old_checkpoints[0].exists())
+        self.assertEqual(len(list(checkpoint_dir.glob("*.json"))), 1)
+
+    def test_checkpoint_resumes_after_write_failure_without_new_ai_calls(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+        checkpoint_dir = self.tmp_path / "checkpoints"
+
+        with mock.patch.object(
+            pipeline,
+            "write_light_novel_epub",
+            side_effect=IOError("disco lleno"),
+        ):
+            first, first_logs, _google, _engines = self._run(
+                config, checkpoint_dir=str(checkpoint_dir)
+            )
+        self.assertEqual(first.status, STATUS_FAILED)
+        self.assertIn("disco lleno", first.error or "")
+        self.assertFalse(self.output_path.exists())
+        self.assertTrue(
+            any("Checkpoint conservado" in line for line in first_logs)
+        )
+        checkpoints = list(checkpoint_dir.glob("*.json"))
+        self.assertEqual(len(checkpoints), 1)
+        raw = checkpoints[0].read_text(encoding="utf-8")
+        self.assertNotIn("sk-prueba-NO-REAL-1234", raw)
+        self.assertNotIn("api_key", raw)
+
+        second, second_logs, _google, engines = self._run(
+            config, checkpoint_dir=str(checkpoint_dir)
+        )
+        self.assertEqual(second.status, STATUS_DONE, second.error)
+        self.assertTrue(self.output_path.is_file())
+        self.assertEqual(second.report.calls, 0)
+        self.assertEqual(engines, {})
+        joined = "\n".join(second_logs)
+        self.assertIn("Checkpoint recuperado", joined)
+        self.assertIn("Checkpoint: traducción reutilizada", joined)
+        self.assertEqual(list(checkpoint_dir.glob("*.json")), [])
+        from src.light_novel_epub import extract_light_novel
+
+        output_book = extract_light_novel(str(self.output_path))
+        self.assertEqual(output_book.title, "Título traducido")
+
+    def test_checkpoint_resumes_partial_translation_batches(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+        checkpoint_dir = self.tmp_path / "checkpoints"
+        stop = threading.Event()
+
+        class StopAfterFirstEngine(FakeEngine):
+            def __init__(self, model_id, event):
+                super().__init__(model_id)
+                self.event = event
+
+            def translate(self, segments, **kwargs):
+                result = super().translate(segments, **kwargs)
+                self.event.set()
+                return result
+
+        with mock.patch.object(pipeline, "TRANSLATION_BATCH_SEGMENTS", 1), \
+             mock.patch.object(pipeline, "AI_RETRY_DELAY_SECONDS", 0):
+            first, first_logs, _google, _engines = self._run(
+                config,
+                stop_event=stop,
+                checkpoint_dir=str(checkpoint_dir),
+                engine_factory=lambda model_id: StopAfterFirstEngine(model_id, stop),
+            )
+            self.assertEqual(first.status, STATUS_CANCELLED)
+            self.assertFalse(self.output_path.exists())
+            self.assertEqual(len(list(checkpoint_dir.glob("*.json"))), 1)
+
+            second, second_logs, _google, _engines = self._run(
+                config, checkpoint_dir=str(checkpoint_dir)
+            )
+        self.assertEqual(second.status, STATUS_DONE, second.error)
+        self.assertTrue(self.output_path.is_file())
+        self.assertEqual(second.report.by_function_calls.get("voice"), 4)
+        self.assertTrue(
+            any("lote(s) ya completados" in line for line in second_logs)
+        )
+        self.assertEqual(list(checkpoint_dir.glob("*.json")), [])
 
     def test_cancel_during_translation_preserves_existing_output(self):
         config = resolve_preset("google_100", [])

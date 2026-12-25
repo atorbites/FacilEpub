@@ -159,6 +159,47 @@ class AppOla2Tests(unittest.TestCase):
             win.deleteLater()
             self.qapp.processEvents()
 
+    def test_long_filename_elides_without_widening_layout(self):
+        label = gui_pyside._ElidedLabel("No file selected")
+        self.addCleanup(label.deleteLater)
+        label.show()
+        label.resize(140, 24)
+        self.qapp.processEvents()
+        full = "Selected: " + "N" * 300
+        label.setText(full)
+        self.qapp.processEvents()
+        self.assertEqual(label.toolTip(), full)
+        self.assertEqual(
+            label.sizePolicy().horizontalPolicy(),
+            gui_pyside.QSizePolicy.Ignored,
+        )
+        self.assertEqual(label.minimumSizeHint().width(), 0)
+        self.assertLessEqual(label.sizeHint().width(), 280)
+        self.assertNotEqual(label.text(), full)
+
+    def test_long_file_name_does_not_widen_tree_column(self):
+        long_path = self.tmp / ("N" * 120 + ".epub")
+        long_path.write_bytes(b"x")
+        before = self.window.doc_tree.columnWidth(0)
+        with mock.patch.object(
+            gui_pyside,
+            "analyze_document",
+            return_value={"lang": "日本語 (JA)", "chars": 1},
+        ):
+            self.window.add_file_to_list(str(long_path))
+            self.assertTrue(
+                self._wait_until(lambda: not self.window._analysis_pending)
+            )
+        item = self.window.doc_tree.topLevelItem(0)
+        self.assertIsNotNone(item)
+        self.assertEqual(item.toolTip(0), str(long_path))
+        self.assertEqual(self.window.doc_tree.columnWidth(0), before)
+        self.assertEqual(
+            self.window.doc_tree.textElideMode(),
+            gui_pyside.Qt.TextElideMode.ElideMiddle,
+        )
+        self.assertIsInstance(self.window.file_label, gui_pyside._ElidedLabel)
+
     def test_analysis_is_cached_and_not_repeated(self):
         f1 = self.tmp / "uno.epub"
         f2 = self.tmp / "dos.epub"
