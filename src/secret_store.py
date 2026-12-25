@@ -44,7 +44,6 @@ import base64
 import binascii
 import json
 import os
-import tempfile
 import threading
 from pathlib import Path
 from typing import Callable, Optional, Protocol
@@ -564,6 +563,26 @@ class SecretStore:
         blob = _protect_payload(backend, payload)
         self._atomic_write(_encode_envelope(blob))
 
+    def _create_temp_file(self, parent: Path) -> tuple[int, str]:
+        """Crea un temporal único con reintentos acotados.
+
+        No se usa ``tempfile.mkstemp``: en Windows, si el directorio rechaza
+        la escritura (por ejemplo, por una política de seguridad) pero
+        ``os.access`` dice que es escribible, su bucle interno de reintentos
+        puede tardar millones de intentos. Aquí cualquier error de permisos
+        se propaga de inmediato.
+        """
+        for _ in range(16):
+            tmp_name = parent / (
+                f".{self._path.name}.{os.getpid()}.{os.urandom(8).hex()}.tmp"
+            )
+            try:
+                fd = os.open(tmp_name, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                return fd, str(tmp_name)
+            except FileExistsError:
+                continue
+        raise OSError("No se pudo crear un archivo temporal único")
+
     def _atomic_write(self, content: bytes) -> None:
         """Escribe en un temporal del mismo directorio y lo reemplaza atómicamente."""
         parent = self._path.parent
@@ -571,9 +590,7 @@ class SecretStore:
         fd: Optional[int] = None
         try:
             parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd, tmp_name = tempfile.mkstemp(
-                prefix=f".{self._path.name}.", suffix=".tmp", dir=str(parent)
-            )
+            fd, tmp_name = self._create_temp_file(parent)
             handle = os.fdopen(fd, "wb")
             fd = None  # el descriptor pasa a ser propiedad de handle
             with handle:

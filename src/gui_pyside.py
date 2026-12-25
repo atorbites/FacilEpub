@@ -32,6 +32,12 @@ from .epub_handler import translate_epub, create_epub_from_texts
 from .epub_viewer import extract_epub_content, get_epub_metadata
 from .ollama_translator import check_ollama_available, is_ollama_model_installed, get_ollama_model_vram_estimate, pull_ollama_model
 from .secret_store import SecretStore
+from .app_data import (
+    CONFIG_FILENAME,
+    PROVIDER_LOG_FILENAME,
+    SECRETS_FILENAME,
+    resolve_app_data_dir,
+)
 from .ai_providers_dialog import AIProvidersDialog
 from .results import (
     BatchResult,
@@ -935,9 +941,18 @@ class App(QMainWindow):
         self._analysis_executor = ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="facil-epub-analysis"
         )
+        # Carpeta de datos escribible. La carpeta del perfil puede estar
+        # bloqueada por permisos; se prueban alternativas antes de fallar.
+        self.data_dir = resolve_app_data_dir()
+        self.config_path = self.data_dir / CONFIG_FILENAME
+        self._migrate_legacy_secret_file()
         # Almacén cifrado de API keys (DPAPI en Windows) y ajustes no secretos
         # de proveedores de IA. Se inicializa antes de load_preferences().
-        self.secret_store = secret_store if secret_store is not None else self._create_secret_store()
+        self.secret_store = (
+            secret_store
+            if secret_store is not None
+            else self._create_secret_store(self.data_dir / SECRETS_FILENAME)
+        )
         self.ai_provider_settings = {}
         self.light_novel_config = None
         self.light_novel_preferred_provider = None
@@ -1298,10 +1313,18 @@ class App(QMainWindow):
         self.analysis_finished.connect(self._apply_analysis)
 
         # load preferences
-        self.config_path = Path.home() / '.facilepub_config.json'
         self.load_preferences()
         self.update_google_usage_label()
         self._update_ai_providers_button()
+        if self.data_dir != Path.home():
+            try:
+                self.signals.log.emit(
+                    f"Los datos de la aplicación se guardan en {self.data_dir} "
+                    "(la carpeta del perfil no permite escritura).",
+                    "blue",
+                )
+            except Exception:
+                pass
 
         self.input_file = None
 
@@ -2352,13 +2375,34 @@ class App(QMainWindow):
             QMessageBox.critical(self, "Error", f"No se pudo crear la ventana del visor:\n{str(e)}")
 
     @staticmethod
-    def _create_secret_store():
+    def _create_secret_store(path=None):
         """Crea el almacén cifrado; si el sistema no lo permite, la app sigue
         funcionando pero las claves no se pueden guardar (degradación explícita)."""
         try:
-            return SecretStore()
+            if path is None:
+                return SecretStore()
+            return SecretStore(path=path)
         except Exception:
             return None
+
+    def _migrate_legacy_secret_file(self):
+        """Copia el almacén antiguo del perfil si ahora usamos otra carpeta."""
+        try:
+            legacy_dir = Path.home()
+            if self.data_dir == legacy_dir:
+                return
+            source = legacy_dir / SECRETS_FILENAME
+            target = self.data_dir / SECRETS_FILENAME
+            if target.exists() or not source.exists():
+                return
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
+        except OSError:
+            pass
 
     @staticmethod
     def _sanitize_model_configs(raw_configs):
@@ -2517,7 +2561,7 @@ class App(QMainWindow):
                 secret_store=self.secret_store,
                 provider_settings=self.ai_provider_settings,
                 settings_changed_callback=self._save_ai_provider_settings,
-                diagnostic_log_path=Path.home() / ".facilepub_provider.log",
+                diagnostic_log_path=self.data_dir / PROVIDER_LOG_FILENAME,
             )
             dlg.exec_()
             self._update_ai_providers_button()
@@ -2786,12 +2830,19 @@ class App(QMainWindow):
     def load_preferences(self):
         import json
         data = {}
-        if not self.config_path.exists():
+        read_path = self.config_path
+        if not read_path.exists():
+            # Si el perfil no permite escritura y usamos una carpeta alternativa,
+            # seguimos leyendo la configuración antigua para no perder ajustes.
+            legacy_path = Path.home() / CONFIG_FILENAME
+            if legacy_path != read_path and legacy_path.exists():
+                read_path = legacy_path
+        if not read_path.exists():
             self.model_configs = {}
             self.ai_provider_settings = {}
             return
         try:
-            loaded = json.loads(self.config_path.read_text(encoding='utf-8'))
+            loaded = json.loads(read_path.read_text(encoding='utf-8'))
             if isinstance(loaded, dict):
                 data = loaded
             else:

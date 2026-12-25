@@ -100,7 +100,8 @@ La base del modo novela ligera incluye gestión de API keys desde la interfaz:
 - En la ventana principal, botón **Proveedores de IA…**.
 - Permite guardar, probar y eliminar claves de **DeepSeek**, **Gemini** y **Alibaba Cloud (Qwen)**.
 - Importación desde archivo: texto para DeepSeek/Gemini y CSV exportado por Alibaba (`apiKey` + `openAiCompatible`) para Alibaba. La importación y el cifrado se ejecutan en segundo plano para que la ventana no se congele; mientras se guarda una clave, el diálogo muestra «Guardando…» y no se puede cerrar hasta que termine.
-- Si el guardado tarda o falla, se registra un diagnóstico local **sin claves** en `.facilepub_provider.log` (en la carpeta del usuario).
+- Si el guardado tarda o falla, se registra un diagnóstico local **sin claves** en `.facilepub_provider.log` (en la carpeta de datos elegida).
+- **Carpeta de datos:** FacilEpub intenta escribir en la carpeta del perfil del usuario y, si Windows la bloquea, prueba `%LOCALAPPDATA%\FacilEpub`, `%APPDATA%\FacilEpub` y, como último recurso, la carpeta oculta `.facilepub-data` junto al proyecto. Usa la primera carpeta donde pueda escribir y guarda allí `.facilepub_config.json`, `.facilepub_secrets.dat` y `.facilepub_provider.log`; si usa una carpeta alternativa, lo muestra en el registro.
 - Las claves se cifran con **DPAPI de Windows** y se guardan aparte (`.facilepub_secrets.dat`). No se escriben en `.facilepub_config.json`, en logs ni en informes; solo se muestra el final de la clave guardada.
 - Alibaba requiere la **Base URL** del workspace (`https://ws-.../compatible-mode/v1`); el CSV la incluye.
 - Modelos en el catálogo inicial: `deepseek-flash`, `deepseek-v4-pro`, Gemini 2.5/3.1/3.5 Flash-Lite, Gemini 3.8 Flash, `qwen4-35b-a3b`, `qwen3.8-flash` y `qwen3.7-flash-2026-07-15`.

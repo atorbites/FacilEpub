@@ -429,6 +429,24 @@ class AppProviderIntegrationTests(unittest.TestCase):
         self.assertIs(callback.__func__, app._save_ai_provider_settings.__func__)
         dialog.exec_.assert_called_once()
 
+    def test_usa_carpeta_alternativa_y_lee_configuracion_antigua(self):
+        fallback = self.tmp / "datos"
+        fallback.mkdir()
+        legacy_config = self.tmp / ".facilepub_config.json"
+        legacy_config.write_text(
+            json.dumps({"remove_blank": True, "model": "Google"}),
+            encoding="utf-8",
+        )
+        with mock.patch.object(
+            gui_pyside, "resolve_app_data_dir", return_value=fallback
+        ):
+            app = self.make_app()
+        self.assertEqual(app.data_dir, fallback)
+        self.assertEqual(app.config_path, fallback / ".facilepub_config.json")
+        self.assertTrue(app.chk_remove_blank.isChecked())
+        self.assertTrue(app.save_preferences())
+        self.assertTrue((fallback / ".facilepub_config.json").exists())
+
     def test_legacy_plaintext_keys_are_migrated_and_removed_from_config(self):
         config_path = self.tmp / ".facilepub_config.json"
         config_path.write_text(

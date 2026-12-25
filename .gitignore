@@ -29,6 +29,9 @@ INFORME_FACILEPUB.md
 *.pem
 *.key
 
+# --- Datos locales de la aplicación (carpeta de respaldo si el perfil no permite escritura) ---
+.facilepub-data/
+
 # --- Logs y temporales ---
 *.log
 *.tmp
