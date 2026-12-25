@@ -55,6 +55,7 @@ pip install -r requirements.txt
 - ✅ Traductor EPUB/PDF a Español
 - ✅ Interfaz gráfica moderna (PySide6)
 - ✅ Soporte **Ollama** (traducción local sin internet)
+- ✅ Proveedores de IA por API (DeepSeek, Gemini, Alibaba Cloud/Qwen) con claves cifradas
 - ✅ Google Translate como alternativa en la nube
 - ✅ Detección automática de idioma
 - ✅ Contador de caracteres
@@ -91,6 +92,19 @@ pip install -r requirements.txt
 
 👉 **Ver guía completa:** `OLLAMA_GUIDE.md`
 
+### Proveedores de IA por API (DeepSeek, Gemini, Alibaba Cloud)
+
+La base del modo novela ligera incluye gestión de API keys desde la interfaz:
+
+- En la ventana principal, botón **Proveedores de IA…**.
+- Permite guardar, probar y eliminar claves de **DeepSeek**, **Gemini** y **Alibaba Cloud (Qwen)**.
+- Importación desde archivo: texto para DeepSeek/Gemini y CSV exportado por Alibaba (`apiKey` + `openAiCompatible`) para Alibaba.
+- Las claves se cifran con **DPAPI de Windows** y se guardan aparte (`.facilepub_secrets.dat`). No se escriben en `.facilepub_config.json`, en logs ni en informes; solo se muestra el final de la clave guardada.
+- Alibaba requiere la **Base URL** del workspace (`https://ws-.../compatible-mode/v1`); el CSV la incluye.
+- Modelos en el catálogo inicial: `deepseek-flash`, `deepseek-v4-pro`, Gemini 2.5/3.1/3.5 Flash-Lite, Gemini 3.8 Flash, `qwen4-35b-a3b`, `qwen3.8-flash` y `qwen3.7-flash-2026-07-15`.
+
+> El Hito 1 deja lista esta base de claves/proveedores, los presets y el estimador de costos. El orquestador que aplica los presets al EPUB y la UI de selección de presets se incorporan en el Hito 2.
+
 ---
 
 ## 📝 Uso
@@ -124,6 +138,7 @@ Códigos de salida del CLI:
 - **Cierre limpio**: si cierras la ventana con una traducción en curso se pide confirmación y se cancela; la aplicación no queda trabajando en segundo plano.
 - **EPUB3 sin NCX**: se añade un NCX a la salida para que el EPUB generado sea válido y se pueda releer.
 - **Sin éxito falso**: la interfaz y el CLI solo anuncian éxito si el archivo de salida existe y pasó la validación.
+- **API keys protegidas**: las claves de los proveedores de IA se guardan cifradas con DPAPI de Windows en `.facilepub_secrets.dat`; las claves antiguas que estuvieran en `.facilepub_config.json` se migran y se eliminan del JSON plano. No se incluyen en logs, informes ni en el repositorio.
 
 ---
 

@@ -31,6 +31,8 @@ from .pdf_handler import extract_text_from_pdf
 from .epub_handler import translate_epub, create_epub_from_texts
 from .epub_viewer import extract_epub_content, get_epub_metadata
 from .ollama_translator import check_ollama_available, is_ollama_model_installed, get_ollama_model_vram_estimate, pull_ollama_model
+from .secret_store import SecretStore
+from .ai_providers_dialog import AIProvidersDialog
 from .results import (
     BatchResult,
     FileResult,
@@ -799,7 +801,7 @@ class EPUBViewerWindow(QMainWindow):
 class App(QMainWindow):
     analysis_finished = Signal(str, str)  # ruta del archivo, texto de análisis
 
-    def __init__(self):
+    def __init__(self, secret_store=None):
         super().__init__()
         self.setWindowTitle("FacilEpub - PySide6")
         self.resize(1000, 700)
@@ -817,6 +819,11 @@ class App(QMainWindow):
         self._analysis_executor = ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="facil-epub-analysis"
         )
+        # Almacén cifrado de API keys (DPAPI en Windows) y ajustes no secretos
+        # de proveedores de IA. Se inicializa antes de load_preferences().
+        self.secret_store = secret_store if secret_store is not None else self._create_secret_store()
+        self.ai_provider_settings = {}
+        self._config_error_message = None
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -918,11 +925,23 @@ class App(QMainWindow):
         # Configure button for selected model
         self.configure_model_btn = QPushButton("⚙")
         self.configure_model_btn.setMaximumWidth(35)
-        self.configure_model_btn.setToolTip("Configurar URL de Ollama u otras opciones")
+        self.configure_model_btn.setToolTip(
+            "Configurar URLs de LibreTranslate/Argos; las API keys de IA se "
+            "configuran en Proveedores de IA"
+        )
         self.configure_model_btn.clicked.connect(self.configure_model)
         model_row.addWidget(self.configure_model_btn)
 
         left_layout.addLayout(model_row)
+
+        # Configuración de API keys de proveedores IA (DeepSeek, Gemini, Alibaba)
+        self.ai_providers_btn = QPushButton("Proveedores de IA…")
+        self.ai_providers_btn.setToolTip(
+            "Configurar API keys de DeepSeek, Gemini y Alibaba Cloud (Qwen).\n"
+            "Las claves se guardan cifradas y no se muestran completas."
+        )
+        self.ai_providers_btn.clicked.connect(self.open_ai_providers)
+        left_layout.addWidget(self.ai_providers_btn)
 
         # --- Ollama specific options (initially hidden) ---
         self.ollama_options_widget = QWidget()
@@ -1153,6 +1172,7 @@ class App(QMainWindow):
         self.config_path = Path.home() / '.facilepub_config.json'
         self.load_preferences()
         self.update_google_usage_label()
+        self._update_ai_providers_button()
 
         self.input_file = None
 
@@ -2198,8 +2218,195 @@ class App(QMainWindow):
             self.signals.log.emit(f"Error creando ventana del visor: {str(e)}", "red")
             QMessageBox.critical(self, "Error", f"No se pudo crear la ventana del visor:\n{str(e)}")
 
+    @staticmethod
+    def _create_secret_store():
+        """Crea el almacén cifrado; si el sistema no lo permite, la app sigue
+        funcionando pero las claves no se pueden guardar (degradación explícita)."""
+        try:
+            return SecretStore()
+        except Exception:
+            return None
+
+    @staticmethod
+    def _sanitize_model_configs(raw_configs):
+        """Elimina api_key de las configuraciones antes de escribirlas."""
+        sanitized = {}
+        if isinstance(raw_configs, dict):
+            for name, entry in raw_configs.items():
+                if isinstance(entry, dict):
+                    sanitized[name] = {
+                        k: v for k, v in entry.items() if k != 'api_key'
+                    }
+                else:
+                    sanitized[name] = entry
+        return sanitized
+
+    @staticmethod
+    def _sanitize_ai_provider_settings(settings):
+        """Solo persiste las URLs base conocidas, nunca claves ni otros datos."""
+        clean = {}
+        if isinstance(settings, dict):
+            for provider in ('deepseek', 'gemini', 'alibaba'):
+                entry = settings.get(provider)
+                if isinstance(entry, dict):
+                    base_url = entry.get('base_url')
+                    if isinstance(base_url, str) and base_url.strip():
+                        clean[provider] = {'base_url': base_url.strip()}
+        return clean
+
+    def _report_config_error(self, message: str):
+        """Registra un fallo de configuración de forma visible, sin secretos."""
+        self._config_error_message = message
+        try:
+            self.signals.log.emit(message, "red")
+        except Exception:
+            pass
+
+    def _write_config_data(self, data):
+        """Escribe el JSON de configuración de forma atómica (temporal + replace)."""
+        import json
+        payload = json.dumps(data, ensure_ascii=False, indent=2)
+        tmp = self.config_path.with_name(
+            f".{self.config_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        try:
+            tmp.write_text(payload, encoding='utf-8')
+            os.replace(tmp, self.config_path)
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+
+    def _migrate_legacy_api_keys(self) -> bool:
+        """Mueve api_key de model_configs al almacén seguro y las quita del JSON.
+
+        Devuelve True si hubo cambios que deban persistirse. Nunca escribe la
+        clave en logs; si el almacén no está disponible, la quita igualmente
+        del archivo plano para no dejar secretos legibles.
+        """
+        changed = False
+        configs = getattr(self, 'model_configs', {})
+        if not isinstance(configs, dict):
+            self.model_configs = {}
+            return False
+        for provider_name, cfg in list(configs.items()):
+            if not isinstance(cfg, dict):
+                continue
+            secret = cfg.get('api_key')
+            if not secret:
+                continue
+            secret = str(secret).strip()
+            stored = False
+            if secret:
+                if self.secret_store is not None:
+                    try:
+                        self.secret_store.set(str(provider_name).strip().lower(), secret)
+                        stored = True
+                    except Exception as e:
+                        try:
+                            self.signals.log.emit(
+                                f"No se pudo migrar la clave de {provider_name} al almacén seguro "
+                                f"({type(e).__name__}); se eliminará del archivo de configuración.",
+                                "red",
+                            )
+                        except Exception:
+                            pass
+                else:
+                    try:
+                        self.signals.log.emit(
+                            f"No hay almacén seguro disponible para {provider_name}; "
+                            "se eliminará la API key antigua del archivo de configuración.",
+                            "red",
+                        )
+                    except Exception:
+                        pass
+            if stored:
+                try:
+                    self.signals.log.emit(
+                        f"API key de {provider_name} migrada al almacén seguro.", "blue"
+                    )
+                except Exception:
+                    pass
+            cfg.pop('api_key', None)
+            changed = True
+        return changed
+
+    def _update_ai_providers_button(self):
+        """Refleja en el botón cuántos proveedores IA tienen clave guardada."""
+        default_tip = (
+            "Configurar API keys de DeepSeek, Gemini y Alibaba Cloud (Qwen).\n"
+            "Las claves se guardan cifradas y no se muestran completas."
+        )
+        try:
+            configured = []
+            read_error = False
+            if self.secret_store is not None:
+                for provider, label in (
+                    ("deepseek", "DeepSeek"),
+                    ("gemini", "Gemini"),
+                    ("alibaba", "Alibaba"),
+                ):
+                    try:
+                        masked = self.secret_store.masked(provider)
+                    except Exception:
+                        read_error = True
+                        masked = None
+                    if masked:
+                        configured.append(label)
+            if read_error:
+                self.ai_providers_btn.setText("Proveedores de IA (revisar)")
+                self.ai_providers_btn.setToolTip(
+                    "No se pudo leer el almacén de claves.\n"
+                    "Abre Proveedores de IA para ver el detalle."
+                )
+            elif configured:
+                self.ai_providers_btn.setText(
+                    f"Proveedores de IA ({len(configured)})"
+                )
+                self.ai_providers_btn.setToolTip(
+                    "API keys configuradas: " + ", ".join(configured) + ".\n"
+                    "Las claves se guardan cifradas y no se muestran completas."
+                )
+            else:
+                self.ai_providers_btn.setText("Proveedores de IA…")
+                self.ai_providers_btn.setToolTip(default_tip)
+        except Exception:
+            self.ai_providers_btn.setText("Proveedores de IA…")
+            self.ai_providers_btn.setToolTip(default_tip)
+
+    def open_ai_providers(self):
+        """Abre la configuración de API keys de DeepSeek, Gemini y Alibaba."""
+        try:
+            dlg = AIProvidersDialog(
+                self,
+                secret_store=self.secret_store,
+                provider_settings=self.ai_provider_settings,
+                settings_changed_callback=self._save_ai_provider_settings,
+            )
+            dlg.exec_()
+            self._update_ai_providers_button()
+        except Exception as e:
+            detail = str(e)
+            if len(detail) > 300:
+                detail = detail[:300] + "…"
+            QMessageBox.critical(
+                self,
+                "Proveedores de IA",
+                f"No se pudo abrir la configuración de proveedores:\n{detail}",
+            )
+
+    def _save_ai_provider_settings(self, settings):
+        """Callback del diálogo: persiste solo la configuración no secreta."""
+        self.ai_provider_settings = dict(settings or {})
+        if not self.save_preferences():
+            raise RuntimeError(
+                "No se pudo guardar la configuración; revisa el archivo y sus permisos."
+            )
+
     def configure_model(self):
-        """Open a configuration dialog to set per-model credentials/URLs."""
+        """Configura URLs no secretas; las API keys van en Proveedores de IA."""
         dlg = QtWidgets.QDialog(self)
         dlg.setWindowTitle('Configurar traductores')
         dlg.setModal(True)
@@ -2207,26 +2414,25 @@ class App(QMainWindow):
 
         tabs = QtWidgets.QTabWidget()
 
-        # Google (API key optional)
+        # Google: el endpoint gratuito actual no usa API key.
         google_widget = QtWidgets.QWidget()
-        g_layout = QtWidgets.QFormLayout(google_widget)
-        g_key = QtWidgets.QLineEdit()
-        g_key.setPlaceholderText('API Key (opcional)')
-        g_key.setText(self.model_configs.get('Google', {}).get('api_key', ''))
-        g_layout.addRow('API Key:', g_key)
+        g_layout = QtWidgets.QVBoxLayout(google_widget)
+        g_note = QtWidgets.QLabel(
+            'Google Translate gratuito no necesita API key.\n'
+            'Las API keys de DeepSeek, Gemini y Alibaba se configuran en '
+            '"Proveedores de IA".'
+        )
+        g_note.setWordWrap(True)
+        g_layout.addWidget(g_note)
         tabs.addTab(google_widget, 'Google')
 
-        # LibreTranslate (URL + optional key)
+        # LibreTranslate (solo URL no secreta)
         libre_widget = QtWidgets.QWidget()
         l_layout = QtWidgets.QFormLayout(libre_widget)
         l_url = QtWidgets.QLineEdit()
         l_url.setPlaceholderText('URL base (ej. https://libretranslate.com)')
         l_url.setText(self.model_configs.get('LibreTranslate', {}).get('url', ''))
-        l_key = QtWidgets.QLineEdit()
-        l_key.setPlaceholderText('API Key (opcional)')
-        l_key.setText(self.model_configs.get('LibreTranslate', {}).get('api_key', ''))
         l_layout.addRow('Base URL:', l_url)
-        l_layout.addRow('API Key:', l_key)
         tabs.addTab(libre_widget, 'LibreTranslate')
 
         # Argos (local models info)
@@ -2243,9 +2449,12 @@ class App(QMainWindow):
         v.addWidget(btns)
 
         def on_save():
-            cfg = getattr(self, 'model_configs', {})
-            cfg['Google'] = {'api_key': g_key.text().strip()}
-            cfg['LibreTranslate'] = {'url': l_url.text().strip(), 'api_key': l_key.text().strip()}
+            cfg = dict(getattr(self, 'model_configs', {}) or {})
+            google_cfg = cfg.get('Google') if isinstance(cfg.get('Google'), dict) else {}
+            google_cfg = dict(google_cfg)
+            google_cfg.pop('api_key', None)
+            cfg['Google'] = google_cfg
+            cfg['LibreTranslate'] = {'url': l_url.text().strip()}
             cfg['Argos'] = cfg.get('Argos', {})
             self.model_configs = cfg
             self.save_preferences()
@@ -2257,86 +2466,145 @@ class App(QMainWindow):
         dlg.exec_()
     # preferences persistence
     def load_preferences(self):
+        import json
+        data = {}
+        if not self.config_path.exists():
+            self.model_configs = {}
+            self.ai_provider_settings = {}
+            return
         try:
-            import json
-            if self.config_path.exists():
-                data = json.loads(self.config_path.read_text(encoding='utf-8'))
-                self.chk_remove_blank.setChecked(data.get('remove_blank', False))
-                # restore model selection if present
-                model = data.get('model', None)
-                if model and hasattr(self, 'model_combo'):
-                    idx = self.model_combo.findText(model)
-                    if idx >= 0:
-                        self.model_combo.setCurrentIndex(idx)
-                # load per-model configuration
-                self.model_configs = data.get('model_configs', {})
-                # load output preferences
-                self.out_same_chk.setChecked(data.get('output_same', True))
-                self.threads_spin.setValue(data.get('max_workers', 2))
-                # Cargar rate delay de Google
-                rate_delay = data.get('google_rate_delay', GOOGLE_RATE_LIMIT_DELAY)
-                if hasattr(self, 'rate_delay_spin'):
-                    self.rate_delay_spin.setValue(int(round(rate_delay * 1000)))
-                    set_google_rate_delay(rate_delay)
-                custom_dirs = data.get('output_custom_dirs', [])
-                custom_enabled = data.get('output_custom_enabled', [])
-                # normalize to length 3
-                while len(custom_dirs) < 3:
-                    custom_dirs.append('')
-                while len(custom_enabled) < 3:
-                    custom_enabled.append(False)
-                for (chk, edit, _), d, en in zip(self.custom_dirs_widgets, custom_dirs, custom_enabled):
-                    try:
-                        chk.setChecked(bool(en))
-                        edit.setText(d or '')
-                    except Exception:
-                        pass
+            loaded = json.loads(self.config_path.read_text(encoding='utf-8'))
+            if isinstance(loaded, dict):
+                data = loaded
             else:
-                self.model_configs = {}
-        except Exception:
-            pass
+                self._report_config_error(
+                    "El archivo de configuración no tiene el formato esperado; "
+                    "se usarán valores por defecto."
+                )
+        except Exception as e:
+            self._report_config_error(
+                f"No se pudo leer el archivo de configuración ({type(e).__name__}); "
+                "se usarán valores por defecto."
+            )
 
-    def save_preferences(self):
+        self.model_configs = (
+            data.get('model_configs', {}) if isinstance(data.get('model_configs'), dict) else {}
+        )
+        self.ai_provider_settings = self._sanitize_ai_provider_settings(
+            data.get('ai_provider_settings', {})
+        )
+
+        # La migración de secretos va primero y aislada de la carga de widgets:
+        # un valor de preferencia inválido no debe dejar claves en texto plano.
+        migrated = False
         try:
-            import json
-            # Load existing config if present so we can remove obsolete keys
+            migrated = self._migrate_legacy_api_keys()
+        except Exception as e:
+            self._report_config_error(
+                f"Error al migrar API keys antiguas ({type(e).__name__}); "
+                "revisa la configuración y vuelve a intentarlo."
+            )
+        if migrated:
+            try:
+                cleaned = dict(data)
+                cleaned['model_configs'] = self._sanitize_model_configs(self.model_configs)
+                cleaned['ai_provider_settings'] = self._sanitize_ai_provider_settings(
+                    self.ai_provider_settings
+                )
+                self._write_config_data(cleaned)
+            except Exception as e:
+                self._report_config_error(
+                    "No se pudo limpiar el archivo de configuración tras migrar las claves "
+                    f"({type(e).__name__}); las claves antiguas podrían seguir en el JSON. "
+                    "Revisa permisos y vuelve a abrir la aplicación."
+                )
+
+        # Preferencias de widgets. Un fallo aquí no revierte la migración ya hecha.
+        try:
+            self.chk_remove_blank.setChecked(data.get('remove_blank', False))
+            model = data.get('model', None)
+            if model and hasattr(self, 'model_combo'):
+                idx = self.model_combo.findText(model)
+                if idx >= 0:
+                    self.model_combo.setCurrentIndex(idx)
+            self.out_same_chk.setChecked(data.get('output_same', True))
+            self.threads_spin.setValue(data.get('max_workers', 2))
+            rate_delay = data.get('google_rate_delay', GOOGLE_RATE_LIMIT_DELAY)
+            if hasattr(self, 'rate_delay_spin'):
+                self.rate_delay_spin.setValue(int(round(rate_delay * 1000)))
+                set_google_rate_delay(rate_delay)
+            custom_dirs = data.get('output_custom_dirs', [])
+            custom_enabled = data.get('output_custom_enabled', [])
+            if not isinstance(custom_dirs, list):
+                custom_dirs = []
+            if not isinstance(custom_enabled, list):
+                custom_enabled = []
+            while len(custom_dirs) < 3:
+                custom_dirs.append('')
+            while len(custom_enabled) < 3:
+                custom_enabled.append(False)
+            for (chk, edit, _), d, en in zip(self.custom_dirs_widgets, custom_dirs, custom_enabled):
+                try:
+                    chk.setChecked(bool(en))
+                    edit.setText(d or '')
+                except Exception:
+                    pass
+        except Exception as e:
+            self._report_config_error(
+                f"Algunas preferencias no se pudieron cargar ({type(e).__name__}); "
+                "se usarán los valores por defecto en esas opciones."
+            )
+
+    def save_preferences(self) -> bool:
+        """Persiste preferencias y URLs no secretas; devuelve False si falla."""
+        import json
+        try:
             existing = {}
             if self.config_path.exists():
                 try:
-                    existing = json.loads(self.config_path.read_text(encoding='utf-8'))
+                    loaded = json.loads(self.config_path.read_text(encoding='utf-8'))
+                    if isinstance(loaded, dict):
+                        existing = loaded
                 except Exception:
                     existing = {}
 
-            # remove old/obsolete keys to clean the config file
             for obsolete in ('remove_dup', 'global_dedupe'):
-                if obsolete in existing:
-                    try:
-                        existing.pop(obsolete, None)
-                    except Exception:
-                        pass
+                existing.pop(obsolete, None)
 
-            # Build current preferences and merge into existing
+            self.model_configs = self._sanitize_model_configs(
+                getattr(self, 'model_configs', {}) or {}
+            )
+            self.ai_provider_settings = self._sanitize_ai_provider_settings(
+                getattr(self, 'ai_provider_settings', {}) or {}
+            )
+
             data = {
-                'remove_blank': self.chk_remove_blank.isChecked()
+                'remove_blank': self.chk_remove_blank.isChecked(),
+                'model_configs': self.model_configs,
+                'ai_provider_settings': self.ai_provider_settings,
+                'output_same': bool(getattr(self, 'out_same_chk', QCheckBox()).isChecked()),
+                'max_workers': self.threads_spin.value(),
+                'output_custom_dirs': [
+                    w[1].text().strip() for w in getattr(self, 'custom_dirs_widgets', [])
+                ],
+                'output_custom_enabled': [
+                    bool(w[0].isChecked()) for w in getattr(self, 'custom_dirs_widgets', [])
+                ],
             }
-            # include model selection if available
             if hasattr(self, 'model_combo'):
                 data['model'] = self.model_combo.currentText()
-            # include per-model configs
-            data['model_configs'] = getattr(self, 'model_configs', {})
-            # persist output preferences
-            data['output_same'] = bool(getattr(self, 'out_same_chk', QCheckBox()).isChecked())
-            data['max_workers'] = self.threads_spin.value()
             if hasattr(self, 'rate_delay_spin'):
                 data['google_rate_delay'] = self.rate_delay_spin.value() / 1000.0
-            data['output_custom_dirs'] = [w[1].text().strip() for w in getattr(self, 'custom_dirs_widgets', [])]
-            data['output_custom_enabled'] = [bool(w[0].isChecked()) for w in getattr(self, 'custom_dirs_widgets', [])]
 
-            # merge and write back (this removes obsolete keys)
             existing.update(data)
-            self.config_path.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding='utf-8')
-        except Exception:
-            pass
+            self._write_config_data(existing)
+            return True
+        except Exception as e:
+            self._report_config_error(
+                f"No se pudo guardar la configuración ({type(e).__name__}); "
+                "comprueba el archivo y sus permisos."
+            )
+            return False
 
 
 def main():
