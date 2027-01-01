@@ -8,7 +8,7 @@ salida se escribió y se validó.
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 STATUS_DONE = "done"
 STATUS_PARTIAL = "partial"
@@ -86,6 +86,8 @@ class FileResult:
     total: int = 0
     failed: int = 0
     copies: List[str] = field(default_factory=list)
+    failures: List[Dict[str, Any]] = field(default_factory=list)
+    checkpoint_path: Optional[str] = None
 
 
 @dataclass

@@ -10,12 +10,13 @@ pagadas.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
 import time
 import uuid
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -86,6 +87,29 @@ MAX_REPORTED_FINDINGS = 5
 # configurado para la función (o se registra la advertencia).
 AI_MAX_ATTEMPTS = 3
 AI_RETRY_DELAY_SECONDS = 0.5
+# Si un lote de traducción falla o queda incompleto, el siguiente intento se
+# hace con lotes más pequeños a partir de este tamaño. Así se evita reenviar
+# tres veces el mismo lote grande que el modelo no consigue cerrar.
+TRANSLATION_SPLIT_MIN_SEGMENTS = 8
+
+# Clasificación legible de los fallos para el diagnóstico y el diálogo de UI.
+ERROR_TYPE_LABELS: Dict[str, str] = {
+    "missing_ids": "faltan ids en la respuesta",
+    "unknown_ids": "la IA devolvió ids que no se enviaron",
+    "invalid_key": "clave con formato inválido",
+    "invalid_type": "valor con tipo inválido",
+    "empty_translation": "traducción vacía",
+    "duplicate_id": "id duplicado",
+    "invalid_json": "JSON inválido",
+    "provider_json_400": "el proveedor abortó la generación del JSON (HTTP 400)",
+    "provider_http": "error HTTP del proveedor",
+    "auth": "autenticación o autorización rechazada",
+    "rate_limit": "límite de peticiones o cuota agotada",
+    "timeout": "tiempo de espera agotado",
+    "server": "error del servidor del proveedor",
+    "config": "configuración inválida",
+    "other": "otro error",
+}
 
 # Checkpoint de traducción: permite reanudar sin repetir llamadas ya pagadas.
 # Solo se reutiliza si el EPUB de entrada y la configuración efectiva coinciden.
@@ -148,7 +172,13 @@ class LightNovelReport:
 
 @dataclass
 class LightNovelOutcome:
-    """Resultado compatible con el worker de la GUI y con informes de costo."""
+    """Resultado compatible con el worker de la GUI y con informes de costo.
+
+    ``failures`` describe los fallos de IA (por lote o función) para el
+    diagnóstico y el reintento selectivo. Cada entrada incluye función, ids
+    afectados, motivo, intentos, tipo de error y si es reintentable.
+    ``checkpoint_path`` es el checkpoint que permite continuar o reintentar.
+    """
 
     status: str = STATUS_FAILED
     output_path: Optional[str] = None
@@ -159,6 +189,8 @@ class LightNovelOutcome:
     warnings: List[str] = field(default_factory=list)
     findings: List[Dict[str, Any]] = field(default_factory=list)
     report: LightNovelReport = field(default_factory=LightNovelReport)
+    failures: List[Dict[str, Any]] = field(default_factory=list)
+    checkpoint_path: Optional[str] = None
 
 
 class _CostLedger:
@@ -285,6 +317,167 @@ def _clean_error(exc: BaseException, secrets: Iterable[str] = ()) -> str:
     return message
 
 
+def _clean_error_text(text: str, limit: int = 500) -> str:
+    value = str(text or "")
+    if len(value) > limit:
+        value = value[:limit] + "…"
+    return value
+
+
+def _format_id_list(ids: Sequence[int], limit: int = 12) -> str:
+    shown = ", ".join(str(item) for item in ids[:limit])
+    if len(ids) > limit:
+        shown += f" … (+{len(ids) - limit})"
+    return shown
+
+
+def _classify_ai_error(
+    exc: Optional[BaseException] = None, message: Optional[str] = None
+) -> str:
+    """Clasifica un fallo de IA para diagnóstico (sin depender del proveedor)."""
+    text = (message if message is not None else (str(exc) if exc else "")).lower()
+    status = getattr(exc, "status_code", None) if exc is not None else None
+    if "no cubre todos los ids" in text or "no cubrió" in text:
+        return "missing_ids"
+    if "que no se recibió" in text:
+        return "unknown_ids"
+    if "no es un id válido" in text:
+        return "invalid_key"
+    if "debe ser una cadena" in text:
+        return "invalid_type"
+    if "está vacía" in text or "está vacia" in text:
+        return "empty_translation"
+    if "repite el id" in text:
+        return "duplicate_id"
+    if "no es un json válido" in text or "json inválido" in text:
+        return "invalid_json"
+    if status == 400 and any(
+        marker in text
+        for marker in (
+            "model output became abnormal",
+            "response_format",
+            "generation was aborted",
+            "json schema",
+        )
+    ):
+        return "provider_json_400"
+    if status in (401, 403):
+        return "auth"
+    if status == 429:
+        return "rate_limit"
+    if isinstance(status, int) and status >= 500:
+        return "server"
+    if "timeout" in text or "tiempo de espera" in text:
+        return "timeout"
+    if isinstance(exc, AIProviderConfigError) or "falta la api key" in text:
+        return "config"
+    if status is not None:
+        return "provider_http"
+    return "other"
+
+
+def _describe_partial_issues(
+    missing_ids: Sequence[int], issues: Optional[Sequence[Mapping[str, Any]]]
+) -> Tuple[str, str]:
+    """Devuelve (motivo legible, tipo de error) de una respuesta parcial."""
+    unknown: List[int] = []
+    invalid_keys: List[str] = []
+    invalid_types: List[int] = []
+    empty: List[int] = []
+    duplicates: List[int] = []
+    for item in issues or []:
+        if not isinstance(item, Mapping):
+            continue
+        kind = item.get("type")
+        if kind == "unknown_id":
+            try:
+                unknown.append(int(item.get("id")))
+            except (TypeError, ValueError):
+                pass
+        elif kind == "invalid_key":
+            key = str(item.get("key") or "")[:40]
+            if key and key not in invalid_keys:
+                invalid_keys.append(key)
+        elif kind == "invalid_type":
+            try:
+                invalid_types.append(int(item.get("id")))
+            except (TypeError, ValueError):
+                pass
+        elif kind == "empty_translation":
+            try:
+                empty.append(int(item.get("id")))
+            except (TypeError, ValueError):
+                pass
+        elif kind == "duplicate_id":
+            try:
+                duplicates.append(int(item.get("id")))
+            except (TypeError, ValueError):
+                pass
+    parts: List[str] = []
+    if missing_ids:
+        parts.append(f"faltan {len(missing_ids)} id(s): {_format_id_list(missing_ids)}")
+    if unknown:
+        parts.append(
+            f"la IA devolvió {len(unknown)} id(s) no enviados: {_format_id_list(unknown)}"
+        )
+    if invalid_keys:
+        parts.append(
+            f"clave(s) inválida(s): {', '.join(repr(k) for k in invalid_keys[:5])}"
+        )
+    if invalid_types:
+        parts.append(
+            f"valor(es) no textual(es) en id(s): {_format_id_list(invalid_types)}"
+        )
+    if empty:
+        parts.append(f"traducción(es) vacía(s) en id(s): {_format_id_list(empty)}")
+    if duplicates:
+        parts.append(f"id(s) duplicado(s): {_format_id_list(duplicates)}")
+    if not parts:
+        parts.append("la respuesta no trajo traducciones válidas")
+    if unknown:
+        error_type = "unknown_ids"
+    elif invalid_types:
+        error_type = "invalid_type"
+    elif invalid_keys:
+        error_type = "invalid_key"
+    elif empty:
+        error_type = "empty_translation"
+    elif missing_ids:
+        error_type = "missing_ids"
+    else:
+        error_type = "other"
+    message = (
+        "La respuesta de la IA para 'translation' quedó incompleta: "
+        + "; ".join(parts)
+        + "."
+    )
+    return message, error_type
+
+
+def _make_failure_entry(
+    function: str,
+    function_label: str,
+    segment_ids: Sequence[int],
+    reason: str,
+    attempts: int,
+    *,
+    retryable: bool,
+    error_type: str,
+) -> Dict[str, Any]:
+    ids = [int(item) for item in segment_ids]
+    return {
+        "function": function,
+        "function_label": function_label,
+        "segment_ids": ids,
+        "count": len(ids),
+        "reason": reason,
+        "attempts": int(attempts),
+        "retryable": bool(retryable),
+        "error_type": error_type,
+        "error_label": ERROR_TYPE_LABELS.get(error_type, error_type),
+    }
+
+
 def _file_sha256(path: str) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -339,6 +532,8 @@ class _Runner:
         google_rate_delay: Optional[float],
         max_workers: Optional[int],
         checkpoint_dir: Optional[str] = None,
+        retry_failed_only: bool = False,
+        resume_checkpoint_path: Optional[str] = None,
     ) -> None:
         self.file_path = file_path
         self.output_path = output_path
@@ -393,6 +588,16 @@ class _Runner:
             phase: False for phase in CHECKPOINT_PHASES
         }
         self._prior_checkpoint_report: Optional[Dict[str, Any]] = None
+        self.failures: List[Dict[str, Any]] = []
+        # Reintento selectivo: solo se procesan los segmentos sin traducir
+        # (normalmente los fallidos) y se conservan las fases ya completadas
+        # del checkpoint. La configuración puede cambiar (p. ej. Google) si se
+        # indica explícitamente un checkpoint.
+        self.retry_failed_only = bool(retry_failed_only)
+        self._resume_checkpoint_path = (
+            Path(resume_checkpoint_path) if resume_checkpoint_path else None
+        )
+        self._explicit_checkpoint = False
 
     # -- utilidades ---------------------------------------------------------
     @property
@@ -518,6 +723,134 @@ class _Runner:
             f"{label}: no se pudo completar tras {attempts} intentos."
         )
 
+    # -- fallos y reintentos adaptativos ------------------------------------
+    def _split_for_retry(self, segments: Sequence[Segment]) -> List[List[Segment]]:
+        """Divide un lote fallido en dos si es lo bastante grande."""
+        if len(segments) <= TRANSLATION_SPLIT_MIN_SEGMENTS:
+            return [list(segments)]
+        middle = (len(segments) + 1) // 2
+        return [list(segments[:middle]), list(segments[middle:])]
+
+    def _record_failure(
+        self,
+        function: str,
+        segments: Sequence[Segment],
+        reason: str,
+        attempts: int,
+        *,
+        retryable: bool,
+        error_type: str,
+        function_label: Optional[str] = None,
+    ) -> None:
+        label = function_label or FUNCTION_LABELS.get(function, function)
+        entry = _make_failure_entry(
+            function,
+            label,
+            [segment.id for segment in segments],
+            _clean_error_text(reason),
+            attempts,
+            retryable=retryable,
+            error_type=error_type,
+        )
+        if entry["segment_ids"] or not retryable:
+            self.failures.append(entry)
+
+    def _record_aux_failure(
+        self, function: str, segments: Sequence[Segment], exc: BaseException
+    ) -> None:
+        message = _clean_error(exc, self._secrets)
+        error_type = _classify_ai_error(exc, message)
+        attempts = AI_MAX_ATTEMPTS if self._is_retryable_ai_error(exc) else 1
+        self._record_failure(
+            function,
+            segments,
+            message,
+            attempts,
+            retryable=False,
+            error_type=error_type,
+        )
+
+    def _finalize_translation_failure(
+        self,
+        function: str,
+        setting,
+        label: str,
+        segments: Sequence[Segment],
+        reason: str,
+        attempts: int,
+        error_type: str,
+    ) -> int:
+        """Aplica el respaldo configurado a un lote que agotó los intentos.
+
+        Devuelve cuántos segmentos siguen sin traducir (0 si Google los cubrió
+        todos). Los que sigan sin traducir se registran como fallo reintentable.
+        """
+        current = list(segments)
+        if setting.fallback == "google":
+            self._warn(
+                f"{label} con IA falló en un lote; se usa Google como respaldo "
+                f"({reason})."
+            )
+            applied, failed = self._google_translate(
+                current,
+                function=function,
+                method="google_fallback",
+                purpose_label=label,
+            )
+            self._log(
+                f"{label}: respaldo Google {applied}/{len(current)} segmentos."
+            )
+            unresolved = [s for s in current if s.translation is None]
+            if not unresolved:
+                return 0
+            google_reason = unresolved[0].error or "Google no tradujo el segmento."
+            reason = f"{reason} | Respaldo Google: {google_reason}"
+            error_type = "provider_http" if error_type == "other" else error_type
+        else:
+            for segment in current:
+                segment.translation = None
+                segment.error = reason
+            self._warn(
+                f"{label} con IA falló en un lote y no tiene respaldo "
+                f"({reason})."
+            )
+            unresolved = current
+        self._record_failure(
+            function,
+            unresolved,
+            reason,
+            attempts,
+            retryable=True,
+            error_type=error_type,
+            function_label=label,
+        )
+        return len(unresolved)
+
+    def _reconstruct_failures_from_segments(self) -> None:
+        """Reconstruye fallos reintentables en checkpoints antiguos sin lista."""
+        grouped: Dict[Tuple[str, str], List[Segment]] = defaultdict(list)
+        for segment in self.segments:
+            if segment.category == CATEGORY_NO_TRANSLATE:
+                continue
+            if segment.translation is not None or not segment.error:
+                continue
+            try:
+                function = categories_for_function(segment.category)
+            except Exception:
+                continue
+            if function not in ("voice", "narration"):
+                continue
+            grouped[(function, segment.error)].append(segment)
+        for (function, reason), segments in grouped.items():
+            self._record_failure(
+                function,
+                segments,
+                reason,
+                AI_MAX_ATTEMPTS,
+                retryable=True,
+                error_type=_classify_ai_error(None, reason),
+            )
+
     def _account_engine_usage(self, engine, function: str, result=None) -> None:
         """Contabiliza el uso real del motor, incluso si la respuesta no valida.
 
@@ -615,18 +948,33 @@ class _Runner:
                 "title": self._metadata_title,
                 "toc": list(self._metadata_toc) if self._metadata_toc is not None else None,
             },
+            "failures": copy.deepcopy(self.failures),
             "prior_report": self.ledger.report(self._estimated_usd).to_dict(),
         }
 
     def _prepare_checkpoint(self) -> None:
-        if self.checkpoint_dir is None:
+        if self.checkpoint_dir is None and self._resume_checkpoint_path is None:
             return
         try:
-            self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
             self._source_hash = _file_sha256(self.file_path)
             self._config_signature = _checkpoint_config_signature(
                 self.config, self.source_language
             )
+            if self._resume_checkpoint_path is not None:
+                self._checkpoint_path = self._resume_checkpoint_path
+                self._explicit_checkpoint = True
+                if not self._checkpoint_path.is_file():
+                    self._checkpoint_enabled = False
+                    self._log(
+                        "No se encontró el checkpoint indicado para reintentar: "
+                        f"{self._checkpoint_path}"
+                    )
+                    return
+                self.checkpoint_dir = self._checkpoint_path.parent
+                self._checkpoint_enabled = True
+                return
+            assert self.checkpoint_dir is not None
+            self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
             self._checkpoint_path = self.checkpoint_dir / (
                 f"ln-{self._source_hash[:24]}-{self._config_signature[:16]}.json"
             )
@@ -703,14 +1051,22 @@ class _Runner:
         ):
             self._log("Checkpoint ignorado: versión incompatible.")
             return
-        if (
-            data.get("source_hash") != self._source_hash
-            or data.get("config_signature") != self._config_signature
-        ):
+        if data.get("source_hash") != self._source_hash:
             self._log(
-                "Checkpoint ignorado: no coincide con el EPUB o la configuración actual."
+                "Checkpoint ignorado: no coincide con el EPUB actual."
             )
             return
+        if data.get("config_signature") != self._config_signature:
+            if self._explicit_checkpoint:
+                self._log(
+                    "Reintento con configuración distinta: se reutiliza el "
+                    "checkpoint indicado."
+                )
+            else:
+                self._log(
+                    "Checkpoint ignorado: no coincide con la configuración actual."
+                )
+                return
         try:
             self._restore_checkpoint(data)
         except Exception as exc:
@@ -890,6 +1246,41 @@ class _Runner:
             self._metadata_toc = metadata_toc
         self._prior_checkpoint_report = prior_report
 
+        raw_failures = data.get("failures")
+        failures: List[Dict[str, Any]] = []
+        if isinstance(raw_failures, list):
+            for item in raw_failures:
+                if not isinstance(item, dict):
+                    continue
+                raw_ids = item.get("segment_ids")
+                if not isinstance(raw_ids, list):
+                    continue
+                try:
+                    ids = [int(value) for value in raw_ids]
+                except (TypeError, ValueError):
+                    continue
+                function = str(item.get("function", ""))
+                error_type = str(item.get("error_type", "other"))
+                failures.append(
+                    _make_failure_entry(
+                        function,
+                        str(
+                            item.get("function_label")
+                            or FUNCTION_LABELS.get(function, function)
+                        ),
+                        ids,
+                        str(item.get("reason", "")),
+                        int(item.get("attempts", 0) or 0),
+                        retryable=bool(item.get("retryable", False)),
+                        error_type=error_type,
+                    )
+                )
+        self.failures = failures
+        if not isinstance(raw_failures, list):
+            # Checkpoints anteriores a esta versión no guardaban la lista de
+            # fallos; se reconstruyen a partir de los segmentos con error.
+            self._reconstruct_failures_from_segments()
+
     def _delete_checkpoint(self) -> None:
         if self._checkpoint_path is None:
             return
@@ -992,12 +1383,19 @@ class _Runner:
             self.max_budget_usd is not None
             and self._estimated_usd > self.max_budget_usd + 1e-9
         ):
-            raise LightNovelPipelineError(
-                "El costo estimado "
-                f"(US${self._estimated_usd:.6f}) supera el presupuesto máximo "
-                f"(US${self.max_budget_usd:.6f}). Ajusta el presupuesto o elige un preset "
-                "más económico."
-            )
+            if self.retry_failed_only:
+                self._log(
+                    "Reintento de fallidos: la estimación del libro completo es "
+                    "solo informativa; el presupuesto se aplica al gasto real del "
+                    "reintento (solo segmentos pendientes)."
+                )
+            else:
+                raise LightNovelPipelineError(
+                    "El costo estimado "
+                    f"(US${self._estimated_usd:.6f}) supera el presupuesto máximo "
+                    f"(US${self.max_budget_usd:.6f}). Ajusta el presupuesto o elige un preset "
+                    "más económico."
+                )
 
     def _analyze(self) -> None:
         setting = self._setting("analysis")
@@ -1039,6 +1437,7 @@ class _Runner:
         except Exception as exc:
             if engine is not None:
                 self._account_engine_usage(engine, "analysis")
+            self._record_aux_failure("analysis", [], exc)
             if setting.fallback == "none":
                 self._degraded = True
             self._warn(
@@ -1145,6 +1544,7 @@ class _Runner:
                     )():
                         raise _Cancelled()
                     failed_batches += 1
+                    self._record_aux_failure("classification", batch, exc)
                     if setting.fallback == "none":
                         self._degraded = True
                     self._warn(
@@ -1178,6 +1578,7 @@ class _Runner:
             engine = self._engine_for("context")
         except Exception as exc:
             self._degraded = True
+            self._record_aux_failure("context", [], exc)
             self._warn(
                 "No se pudo preparar el contexto entre capítulos: "
                 f"{_clean_error(exc, self._secrets)}."
@@ -1220,6 +1621,7 @@ class _Runner:
                     self.stop_event, "is_set", lambda: False
                 )():
                     raise _Cancelled()
+                self._record_aux_failure("context", [], exc)
                 if setting.fallback == "none":
                     self._degraded = True
                 self._warn(
@@ -1319,34 +1721,61 @@ class _Runner:
         setting = self._setting(function)
         engine = self._engine_for(function)
         label = FUNCTION_LABELS.get(function, function)
-        failures = 0
-        total = len(segments)
+        all_segments = list(segments)
+        pending = [
+            segment
+            for segment in all_segments
+            if segment.translation is None
+            and (self.retry_failed_only or segment.error is None)
+        ]
+        reused = len(all_segments) - len(pending)
+        if reused:
+            self._log(
+                f"Checkpoint: {label}: {reused} segmento(s) ya traducidos o "
+                "marcados se reutilizaron."
+            )
+        if not pending:
+            self._log(
+                f"Checkpoint: {label}: no hay segmentos pendientes de traducción."
+            )
+            return 0
+        if self.retry_failed_only:
+            for segment in pending:
+                segment.error = None
+        total = len(pending)
         processed = 0
-        skipped_batches = 0
-        for chapter_index, batch in _chapter_batches(
-            segments,
-            max_segments=TRANSLATION_BATCH_SEGMENTS,
-            max_chars=TRANSLATION_BATCH_CHARS,
-        ):
+        failed_total = 0
+        queue: deque = deque(
+            (chapter_index, list(batch), 0)
+            for chapter_index, batch in _chapter_batches(
+                pending,
+                max_segments=TRANSLATION_BATCH_SEGMENTS,
+                max_chars=TRANSLATION_BATCH_CHARS,
+            )
+        )
+        partial_method = getattr(engine, "translate_partial", None)
+        if not callable(partial_method):
+            partial_method = None
+
+        while queue:
             self._check_cancel()
-            if all(
-                segment.translation is not None or segment.error is not None
-                for segment in batch
-            ):
-                processed += len(batch)
-                failures += sum(
-                    1
-                    for segment in batch
-                    if segment.translation is None and segment.error is not None
-                )
-                skipped_batches += 1
-                self._emit_progress(
-                    30 + int(45 * (processed / max(1, total)))
-                )
+            chapter_index, current, attempts_used = queue.popleft()
+            remaining = [
+                segment for segment in current if segment.translation is None
+            ]
+            if not remaining:
                 continue
+            attempt_number = attempts_used + 1
             context = self._translation_context(chapter_index)
 
-            def call_translation(batch=batch, context=context):
+            def call_engine(batch=remaining, context=context):
+                if partial_method is not None:
+                    return partial_method(
+                        batch,
+                        analysis=self.analysis,
+                        context=context,
+                        max_tokens=4096,
+                    )
                 return engine.translate(
                     batch,
                     analysis=self.analysis,
@@ -1354,85 +1783,128 @@ class _Runner:
                     max_tokens=4096,
                 )
 
-            def validate_translation(result, batch=batch):
-                data = result.data
-                if not isinstance(data, dict):
-                    raise LightNovelPipelineError(
-                        "La traducción IA devolvió un formato inesperado."
-                    )
-                values: Dict[int, str] = {}
-                missing = []
-                for segment in batch:
-                    value = data.get(segment.id)
-                    if isinstance(value, str) and value.strip():
-                        values[segment.id] = value.strip()
-                    else:
-                        missing.append(segment)
-                if missing:
-                    raise LightNovelPipelineError(
-                        f"La respuesta IA no cubrió {len(missing)} segmento(s)."
-                    )
-                return values
-
             try:
-                values, _result = self._call_ai_with_retries(
-                    engine, function, call_translation, validate_translation
-                )
-                for segment in batch:
-                    segment.translation = values[segment.id]
-                    segment.method = "ai"
-                    segment.error = None
+                result = call_engine()
             except BudgetExceededError:
                 raise
             except _Cancelled:
                 raise
             except Exception as exc:
+                self._account_engine_usage(engine, function)
                 if self.stop_event is not None and getattr(
                     self.stop_event, "is_set", lambda: False
                 )():
                     raise _Cancelled()
                 message = _clean_error(exc, self._secrets)
-                if setting.fallback == "google":
-                    self._warn(
-                        f"{label} con IA falló en un lote; se usa Google como respaldo "
-                        f"({message})."
-                    )
-                    fallback_applied, fallback_failed = self._google_translate(
-                        batch,
-                        function=function,
-                        method="google_fallback",
-                        purpose_label=label,
-                    )
-                    failures += fallback_failed
-                    processed += len(batch)
+                error_type = _classify_ai_error(exc, message)
+                if not self._is_retryable_ai_error(exc):
                     self._log(
-                        f"{label}: respaldo Google {fallback_applied}/{len(batch)} segmentos."
+                        f"{label}: error no recuperable en un lote ({message}); "
+                        "no se reintenta."
                     )
+                    failed_total += self._finalize_translation_failure(
+                        function,
+                        setting,
+                        label,
+                        remaining,
+                        message,
+                        attempt_number,
+                        error_type,
+                    )
+                    processed += len(remaining)
+                elif attempt_number >= AI_MAX_ATTEMPTS:
+                    self._log(
+                        f"{label}: fallo temporal en el intento "
+                        f"{attempt_number}/{AI_MAX_ATTEMPTS} ({message}); "
+                        "se agotaron los intentos."
+                    )
+                    failed_total += self._finalize_translation_failure(
+                        function,
+                        setting,
+                        label,
+                        remaining,
+                        message,
+                        attempt_number,
+                        error_type,
+                    )
+                    processed += len(remaining)
                 else:
-                    for segment in batch:
-                        segment.translation = None
-                        segment.error = message
-                    failures += len(batch)
-                    processed += len(batch)
-                    self._warn(
-                        f"{label} con IA falló en un lote y no tiene respaldo "
-                        f"({message})."
+                    self._log(
+                        f"{label}: fallo temporal en el intento "
+                        f"{attempt_number}/{AI_MAX_ATTEMPTS} ({message}); "
+                        "reintentando…"
                     )
-                self._emit_progress(
-                    30 + int(45 * (processed / max(1, total)))
-                )
+                    self._sleep_for_retry(attempt_number)
+                    for piece in self._split_for_retry(remaining):
+                        queue.append((chapter_index, piece, attempt_number))
+                self._emit_progress(30 + int(45 * (processed / max(1, total))))
                 self._save_checkpoint()
                 continue
-            processed += len(batch)
+
+            self._account_engine_usage(engine, function, result)
+            data = getattr(result, "data", None)
+            if not isinstance(data, dict):
+                data = {}
+            issues = list(getattr(result, "issues", []) or [])
+            values: Dict[int, str] = {}
+            missing: List[Segment] = []
+            for segment in remaining:
+                value = data.get(segment.id)
+                if isinstance(value, str) and value.strip():
+                    values[segment.id] = value.strip()
+                else:
+                    missing.append(segment)
+            for segment in remaining:
+                if segment.id in values:
+                    segment.translation = values[segment.id]
+                    segment.method = "ai"
+                    segment.error = None
+            applied_now = len(values)
+            if applied_now:
+                processed += applied_now
+            if not missing:
+                self._emit_progress(30 + int(45 * (processed / max(1, total))))
+                self._save_checkpoint()
+                continue
+
+            reason, error_type = _describe_partial_issues(
+                [segment.id for segment in missing], issues
+            )
+            if applied_now:
+                self._log(
+                    f"{label}: lote parcial: {applied_now}/{len(remaining)} "
+                    f"traducidos; quedan {len(missing)} ({reason})."
+                )
+            if attempt_number >= AI_MAX_ATTEMPTS:
+                self._log(
+                    f"{label}: fallo temporal en el intento "
+                    f"{attempt_number}/{AI_MAX_ATTEMPTS} ({reason}); "
+                    "se agotaron los intentos."
+                )
+                failed_total += self._finalize_translation_failure(
+                    function,
+                    setting,
+                    label,
+                    missing,
+                    reason,
+                    attempt_number,
+                    error_type,
+                )
+                processed += len(missing)
+            else:
+                self._log(
+                    f"{label}: fallo temporal en el intento "
+                    f"{attempt_number}/{AI_MAX_ATTEMPTS} ({reason}); "
+                    "reintentando…"
+                )
+                self._sleep_for_retry(attempt_number)
+                for piece in self._split_for_retry(missing):
+                    queue.append((chapter_index, piece, attempt_number))
             self._emit_progress(30 + int(45 * (processed / max(1, total))))
             self._save_checkpoint()
-        if skipped_batches:
-            self._log(
-                f"Checkpoint: {label}: {skipped_batches} lote(s) ya completados "
-                "se reutilizaron."
-            )
-        self._log(f"{label}: IA {processed - failures}/{total} segmentos.")
-        return failures
+
+        self._log(f"{label}: IA {processed - failed_total}/{total} segmentos.")
+        return failed_total
 
     def _translate(self) -> None:
         total_segments = [
@@ -1457,8 +1929,20 @@ class _Runner:
             if not segments:
                 continue
             setting = self._setting(function)
+            label = FUNCTION_LABELS.get(function, function)
             if setting.method == "google":
-                self._translate_google_function(function, segments)
+                pending = [
+                    segment
+                    for segment in segments
+                    if segment.translation is None
+                    and (self.retry_failed_only or segment.error is None)
+                ]
+                if not pending:
+                    self._log(
+                        f"Checkpoint: {label}: no hay segmentos pendientes de Google."
+                    )
+                else:
+                    self._translate_google_function(function, pending)
             elif setting.method == "ai":
                 self._translate_ai_function(function, segments)
             else:
@@ -1514,6 +1998,7 @@ class _Runner:
                         "No se pudo preparar la revisión de nombres con IA: "
                         f"{_clean_error(exc, self._secrets)}."
                     )
+                    self._record_aux_failure("name_review", [], exc)
                     engine = None
                 if engine is not None:
                     batches = _iter_batches(
@@ -1522,21 +2007,38 @@ class _Runner:
                         max_chars=REVIEW_BATCH_CHARS,
                     )
                     corrected_total = 0
+                    partial_review = getattr(engine, "review_names_partial", None)
                     for batch in batches:
                         self._check_cancel()
                         try:
+                            def call_review(batch=batch):
+                                if callable(partial_review):
+                                    return partial_review(
+                                        batch,
+                                        analysis=self.analysis,
+                                        max_tokens=4096,
+                                    )
+                                return engine.review_names(
+                                    batch, analysis=self.analysis, max_tokens=4096
+                                )
+
                             corrected, _result = self._call_ai_with_retries(
                                 engine,
                                 "name_review",
-                                lambda batch=batch: engine.review_names(
-                                    batch, analysis=self.analysis, max_tokens=4096
-                                ),
+                                call_review,
                                 lambda result, batch=batch: (
                                     self._apply_review_corrections(
                                         result.data, batch
                                     )
                                 ),
                             )
+                            issues = list(getattr(_result, "issues", []) or [])
+                            if issues:
+                                self._log(
+                                    "Revisión de nombres: "
+                                    f"{len(issues)} entrada(s) inválida(s) ignorada(s) "
+                                    "en la respuesta."
+                                )
                             corrected_total += corrected
                         except BudgetExceededError:
                             raise
@@ -1548,6 +2050,7 @@ class _Runner:
                                 self.stop_event, "is_set", lambda: False
                             )():
                                 raise _Cancelled()
+                            self._record_aux_failure("name_review", batch, exc)
                             if setting.fallback == "none":
                                 self._degraded = True
                             self._warn(
@@ -1606,6 +2109,7 @@ class _Runner:
                         "No se pudo preparar el QA con IA: "
                         f"{_clean_error(exc, self._secrets)}."
                     )
+                    self._record_aux_failure("qa", [], exc)
                     engine = None
                 if engine is not None:
                     batches = _iter_batches(
@@ -1614,21 +2118,38 @@ class _Runner:
                         max_chars=REVIEW_BATCH_CHARS,
                     )
                     corrected_total = 0
+                    partial_review = getattr(engine, "review_qa_partial", None)
                     for batch in batches:
                         self._check_cancel()
                         try:
+                            def call_review(batch=batch):
+                                if callable(partial_review):
+                                    return partial_review(
+                                        batch,
+                                        analysis=self.analysis,
+                                        max_tokens=4096,
+                                    )
+                                return engine.review_qa(
+                                    batch, analysis=self.analysis, max_tokens=4096
+                                )
+
                             corrected, _result = self._call_ai_with_retries(
                                 engine,
                                 "qa",
-                                lambda batch=batch: engine.review_qa(
-                                    batch, analysis=self.analysis, max_tokens=4096
-                                ),
+                                call_review,
                                 lambda result, batch=batch: (
                                     self._apply_review_corrections(
                                         result.data, batch
                                     )
                                 ),
                             )
+                            issues = list(getattr(_result, "issues", []) or [])
+                            if issues:
+                                self._log(
+                                    "QA: "
+                                    f"{len(issues)} entrada(s) inválida(s) ignorada(s) "
+                                    "en la respuesta."
+                                )
                             corrected_total += corrected
                         except BudgetExceededError:
                             raise
@@ -1640,6 +2161,7 @@ class _Runner:
                                 self.stop_event, "is_set", lambda: False
                             )():
                                 raise _Cancelled()
+                            self._record_aux_failure("qa", batch, exc)
                             if setting.fallback == "none":
                                 self._degraded = True
                             self._warn(
@@ -1789,6 +2311,7 @@ class _Runner:
                 )():
                     raise _Cancelled()
                 message = _clean_error(exc, self._secrets)
+                self._record_aux_failure("metadata", [], exc)
                 self._warn(f"Los metadatos con IA fallaron ({message}).")
                 if setting.fallback == "google":
                     self._log("Metadatos: usando Google como respaldo…")
@@ -1958,6 +2481,13 @@ class _Runner:
         output_path: Optional[str] = None,
     ) -> LightNovelOutcome:
         self._merge_epub_warnings()
+        checkpoint_path = None
+        if (
+            self._checkpoint_enabled
+            and self._checkpoint_path is not None
+            and self._checkpoint_path.exists()
+        ):
+            checkpoint_path = str(self._checkpoint_path)
         return LightNovelOutcome(
             status=status,
             output_path=output_path,
@@ -1968,6 +2498,8 @@ class _Runner:
             warnings=list(self.warnings),
             findings=[finding.to_dict() for finding in self.findings],
             report=self.ledger.report(self._estimated_usd),
+            failures=copy.deepcopy(self.failures),
+            checkpoint_path=checkpoint_path,
         )
 
     def _log_report(self) -> None:
@@ -2030,6 +2562,40 @@ class _Runner:
             self._check_cancel()
             self._prepare_checkpoint()
             self._load_checkpoint()
+            if self.retry_failed_only:
+                if not self._checkpoint_restored:
+                    raise LightNovelPipelineError(
+                        "No hay un checkpoint utilizable para reintentar los "
+                        "fallidos. Repite la traducción completa."
+                    )
+                self._phase_done["translation"] = False
+                old_retryable_labels = {
+                    item.get("function_label")
+                    or FUNCTION_LABELS.get(
+                        item.get("function"), item.get("function")
+                    )
+                    for item in self.failures
+                    if item.get("retryable")
+                }
+                if old_retryable_labels:
+                    prefixes = tuple(
+                        f"{label} con IA falló en un lote"
+                        for label in old_retryable_labels
+                        if label
+                    )
+                    self.warnings = [
+                        warning
+                        for warning in self.warnings
+                        if not (prefixes and warning.startswith(prefixes))
+                    ]
+                self.failures = [
+                    item for item in self.failures if not item.get("retryable")
+                ]
+                self._log(
+                    "Reintento de fallidos: solo se traducirán los segmentos sin "
+                    "traducir; análisis, clasificación, contexto, revisión, QA y "
+                    "metadatos se conservan."
+                )
             self._phase_analysis()
             self._phase_classification()
             self._phase_context()
@@ -2037,8 +2603,20 @@ class _Runner:
             self._phase_name_review()
             self._phase_qa()
             self._phase_metadata()
+            if self.retry_failed_only:
+                has_retryable_left = any(
+                    item.get("retryable") for item in self.failures
+                )
+                has_aux_failures = any(
+                    not item.get("retryable") for item in self.failures
+                )
+                if not has_retryable_left and not has_aux_failures:
+                    self._degraded = False
             outcome = self._apply_and_write()
-            self._delete_checkpoint()
+            if not any(item.get("retryable") for item in self.failures):
+                self._delete_checkpoint()
+            # Si aún quedan segmentos por traducir, se conserva el checkpoint
+            # para que el usuario pueda reintentarlos sin repetir el libro.
         except _Cancelled:
             self._log("Traducción cancelada por el usuario; no se guarda el EPUB.")
             outcome = self._outcome(
@@ -2062,15 +2640,21 @@ class _Runner:
             )
         finally:
             self._log_report()
+        has_retryable_failures = any(
+            item.get("retryable") for item in self.failures
+        )
         if (
-            outcome.status in (STATUS_CANCELLED, STATUS_FAILED)
+            (
+                outcome.status in (STATUS_CANCELLED, STATUS_FAILED)
+                or has_retryable_failures
+            )
             and self._checkpoint_enabled
             and self._checkpoint_path is not None
             and self._checkpoint_path.exists()
         ):
             self._log(
-                "Checkpoint conservado: al repetir esta novela con la misma "
-                "configuración se reutilizará el progreso ya pagado."
+                "Checkpoint conservado: podrás reintentar los segmentos fallidos "
+                "sin volver a pagar lo ya traducido."
             )
         return outcome
 
@@ -2092,6 +2676,8 @@ def run_light_novel_translation(
     google_rate_delay: Optional[float] = None,
     max_workers: Optional[int] = None,
     checkpoint_dir: Optional[str] = None,
+    retry_failed_only: bool = False,
+    resume_checkpoint_path: Optional[str] = None,
 ) -> LightNovelOutcome:
     """Ejecuta el modo novela ligera sobre un EPUB.
 
@@ -2100,6 +2686,12 @@ def run_light_novel_translation(
     solo se reemplaza al final, tras escribir un temporal y validarlo.
     Si ``checkpoint_dir`` no es ``None``, el progreso se guarda en esa carpeta
     y se reanuda automáticamente cuando el EPUB y la configuración coinciden.
+
+    Con ``retry_failed_only=True`` y ``resume_checkpoint_path`` se reutiliza el
+    checkpoint indicado y solo se vuelven a traducir los segmentos que no
+    tienen traducción (los fallidos). La configuración puede ser distinta de
+    la original (por ejemplo Google para las funciones fallidas), pero el EPUB
+    de origen debe ser el mismo.
     """
     runner = _Runner(
         file_path,
@@ -2117,6 +2709,8 @@ def run_light_novel_translation(
         google_rate_delay=google_rate_delay,
         max_workers=max_workers,
         checkpoint_dir=checkpoint_dir,
+        retry_failed_only=retry_failed_only,
+        resume_checkpoint_path=resume_checkpoint_path,
     )
     return runner.run()
 

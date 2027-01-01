@@ -744,6 +744,36 @@ class TranslateTests(unittest.TestCase):
         self.assertEqual(len(client.calls), 1)
         self.assertEqual(len(engine.usages), 1)
 
+    def test_translate_partial_accepts_valid_ids_and_reports_issues(self):
+        payload = {"10": "Él dijo:\n«Voy.»", "99": "sobra", "once": "clave rara"}
+        engine, client = engine_with_payload(payload)
+        result = engine.translate_partial(self.segments)
+        self.assertEqual(result.data, {10: "Él dijo:\n«Voy.»"})
+        self.assertEqual(len(result.usages), 1)
+        self.assertEqual(result.usages[0].purpose, PURPOSE_TRANSLATION)
+        types = [issue.get("type") for issue in result.issues]
+        self.assertIn("unknown_id", types)
+        self.assertIn("invalid_key", types)
+        self.assertIn("missing_id", types)
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(len(engine.usages), 1)
+
+    def test_translate_partial_drops_empty_translation_and_invalid_type(self):
+        payload = {"10": "   ", "11": 7}
+        engine, client = engine_with_payload(payload)
+        result = engine.translate_partial(self.segments)
+        self.assertEqual(result.data, {})
+        types = [issue.get("type") for issue in result.issues]
+        self.assertIn("empty_translation", types)
+        self.assertIn("invalid_type", types)
+        self.assertEqual(len(engine.usages), 1)
+
+    def test_translate_partial_invalid_json_still_raises(self):
+        engine, client = make_engine("esto no es json")
+        with self.assertRaises(LightNovelAIError):
+            engine.translate_partial(self.segments)
+        self.assertEqual(len(engine.usages), 1)
+
     def test_translate_rejects_extra_id_and_non_string_value(self):
         cases = {
             "id_extra": {"10": "a", "11": "b", "99": "c"},
@@ -949,6 +979,24 @@ class ReviewQATests(unittest.TestCase):
                 with self.assertRaises(LightNovelAIError):
                     engine.review_qa(self.segments)
                 self.assertEqual(len(engine.usages), 1)
+
+    def test_review_qa_partial_ignores_invalid_values_and_keeps_valid_ones(self):
+        payload = {"1": "Alice dijo.", "2": None, "99": "sobra", "otro": 5}
+        engine, client = engine_with_payload(payload)
+        result = engine.review_qa_partial(self.segments, analysis=self.analysis)
+        self.assertEqual(result.data, {1: "Alice dijo."})
+        types = [issue.get("type") for issue in result.issues]
+        self.assertIn("invalid_type", types)
+        self.assertIn("unknown_id", types)
+        self.assertIn("invalid_key", types)
+        self.assertEqual(len(result.usages), 1)
+        self.assertEqual(len(engine.usages), 1)
+
+    def test_review_qa_partial_ignores_empty_correction(self):
+        engine, client = engine_with_payload({"1": "   ", "2": "Alice sonrió."})
+        result = engine.review_qa_partial(self.segments)
+        self.assertEqual(result.data, {})
+        self.assertTrue(any(issue.get("type") == "empty_translation" for issue in result.issues))
 
     def test_review_qa_empty_segments_returns_empty_without_call(self):
         engine, client = engine_with_payload({})

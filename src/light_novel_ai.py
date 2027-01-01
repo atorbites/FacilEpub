@@ -255,13 +255,21 @@ def _mapping_from_payload(
     *,
     purpose: str,
     require_all: bool,
+    lenient: bool = False,
+    issues: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[int, str]:
     """Convierte un objeto ``{"<id>": "<texto>"}`` en ``dict[int, str]``.
 
-    Rechaza claves que no sean ids enteros, ids no recibidos, ids duplicados
-    (por ejemplo ``"1"`` y ``"01"``) y valores que no sean cadenas. Con
-    ``require_all=True`` exige que estén todos los ids recibidos; con
-    ``require_all=False`` (revisiones) acepta un subconjunto.
+    En modo estricto (por defecto) rechaza claves que no sean ids enteros,
+    ids no recibidos, ids duplicados (por ejemplo ``"1"`` y ``"01"``) y
+    valores que no sean cadenas. Con ``require_all=True`` exige que estén
+    todos los ids recibidos; con ``require_all=False`` (revisiones) acepta un
+    subconjunto.
+
+    Con ``lenient=True`` no lanza por esas entradas: las ignora, anota el
+    motivo en ``issues`` y devuelve las entradas válidas. Los ids faltantes
+    también se anotan en ``issues``. El llamador decide después si la
+    respuesta vacía o incompleta es aceptable o debe reintentarse.
     """
     if not isinstance(payload, dict):
         raise LightNovelAIError(
@@ -270,30 +278,46 @@ def _mapping_from_payload(
         )
     expected_set = set(expected_ids)
     values: Dict[int, str] = {}
+    notes: List[Dict[str, Any]] = issues if issues is not None else []
     for raw_id, raw_value in payload.items():
         if not isinstance(raw_id, str):
+            if lenient:
+                notes.append({"type": "invalid_key", "key": repr(raw_id)[:80]})
+                continue
             raise LightNovelAIError(
                 f"La respuesta de la IA para '{purpose}' contiene una clave que "
                 "no es un id válido."
             )
         key = raw_id.strip()
         if not _INT_KEY_RE.fullmatch(key):
+            if lenient:
+                notes.append({"type": "invalid_key", "key": raw_id[:80]})
+                continue
             raise LightNovelAIError(
                 f"La respuesta de la IA para '{purpose}' contiene una clave que "
                 f"no es un id válido: {raw_id!r}."
             )
         segment_id = int(key)
         if segment_id not in expected_set:
+            if lenient:
+                notes.append({"type": "unknown_id", "id": segment_id})
+                continue
             raise LightNovelAIError(
                 f"La respuesta de la IA para '{purpose}' contiene el id "
                 f"{segment_id}, que no se recibió."
             )
         if segment_id in values:
+            if lenient:
+                notes.append({"type": "duplicate_id", "id": segment_id})
+                continue
             raise LightNovelAIError(
                 f"La respuesta de la IA para '{purpose}' repite el id "
                 f"{segment_id}."
             )
         if not isinstance(raw_value, str):
+            if lenient:
+                notes.append({"type": "invalid_type", "id": segment_id})
+                continue
             raise LightNovelAIError(
                 f"El valor del id {segment_id} en la respuesta de la IA para "
                 f"'{purpose}' debe ser una cadena de texto."
@@ -302,10 +326,14 @@ def _mapping_from_payload(
     if require_all:
         missing = [sid for sid in expected_ids if sid not in values]
         if missing:
-            raise LightNovelAIError(
-                f"La respuesta de la IA para '{purpose}' no cubre todos los ids; "
-                f"faltan: {_format_ids(missing)}."
-            )
+            if lenient:
+                for sid in missing:
+                    notes.append({"type": "missing_id", "id": sid})
+            else:
+                raise LightNovelAIError(
+                    f"La respuesta de la IA para '{purpose}' no cubre todos los ids; "
+                    f"faltan: {_format_ids(missing)}."
+                )
     # Se devuelven en el orden en que se recibieron los segmentos.
     return {sid: values[sid] for sid in expected_ids if sid in values}
 
@@ -1014,6 +1042,69 @@ class LightNovelAI:
                 )
         return AIFunctionResult(data=translations, usages=[record])
 
+    def translate_partial(
+        self,
+        segments: Sequence[Segment],
+        *,
+        analysis: Any = None,
+        context: str = "",
+        max_tokens: int = 4096,
+    ) -> AIFunctionResult:
+        """Como :meth:`translate`, pero acepta una respuesta incompleta.
+
+        Devuelve en ``data`` solo los ids con traducción válida y no vacía, y
+        en ``issues`` los motivos por los que otros ids quedaron fuera: id
+        faltante, id no enviado, clave inválida, tipo inválido o traducción
+        vacía. Un JSON inválido o que no sea un objeto sigue lanzando
+        ``LightNovelAIError`` para que el orquestador reintente el lote.
+        """
+        _require_max_tokens(max_tokens)
+        segment_list = _as_segment_list(segments, purpose="translate")
+        _require_string(context, "context")
+        characters, glossary, summary = _coerce_analysis(analysis)
+        if not segment_list:
+            return AIFunctionResult(data={}, usages=[])
+
+        blocks = [_format_analysis_parts(characters, glossary, summary)]
+        if context.strip():
+            blocks.append(
+                "Contexto de capítulos anteriores (resúmenes):\n" + context.strip()
+            )
+        blocks.append(
+            "Traduce los siguientes segmentos (json: id → texto original):\n"
+            + _segments_source_json(segment_list)
+        )
+        text, record = self._complete(
+            purpose=PURPOSE_TRANSLATION,
+            messages=[
+                {"role": "system", "content": self._translate_system_prompt()},
+                {"role": "user", "content": "\n\n".join(blocks)},
+            ],
+            max_tokens=max_tokens,
+        )
+        payload = _parse_json_payload(text, purpose=PURPOSE_TRANSLATION)
+        expected_ids = [segment.id for segment in segment_list]
+        issues: List[Dict[str, Any]] = []
+        translations = _mapping_from_payload(
+            payload,
+            expected_ids,
+            purpose=PURPOSE_TRANSLATION,
+            require_all=True,
+            lenient=True,
+            issues=issues,
+        )
+        by_id = {segment.id: segment for segment in segment_list}
+        valid: Dict[int, str] = {}
+        for segment_id in expected_ids:
+            if segment_id not in translations:
+                continue
+            value = translations[segment_id]
+            if by_id[segment_id].source_text.strip() and not value.strip():
+                issues.append({"type": "empty_translation", "id": segment_id})
+                continue
+            valid[segment_id] = value
+        return AIFunctionResult(data=valid, usages=[record], issues=issues)
+
     # ------------------------------------------------------------------
     # review_names
     # ------------------------------------------------------------------
@@ -1066,6 +1157,63 @@ class LightNovelAI:
         return AIFunctionResult(
             data=self._filter_corrections(corrections, segment_list, PURPOSE_NAME_REVIEW),
             usages=[record],
+        )
+
+    def review_names_partial(
+        self,
+        segments: Sequence[Segment],
+        *,
+        analysis: Any = None,
+        max_tokens: int = 4096,
+    ) -> AIFunctionResult:
+        """Como :meth:`review_names`, ignorando entradas inválidas.
+
+        Acepta las correcciones válidas y anota en ``issues`` las claves/valores
+        inválidos (por ejemplo un ``null`` o un texto vacío) sin tirar todo el
+        lote. Un JSON inválido sigue lanzando ``LightNovelAIError``.
+        """
+        _require_max_tokens(max_tokens)
+        segment_list = _as_segment_list(
+            segments, purpose="review_names", check_translation=True
+        )
+        characters, glossary, summary = _coerce_analysis(analysis)
+        if not segment_list:
+            return AIFunctionResult(data={}, usages=[])
+
+        analysis_block = _format_analysis_parts(characters, glossary, summary)
+        user = (
+            f"{analysis_block}\n\n"
+            "Revisa estos segmentos (json: id → texto actual). Corrige solo "
+            "nombres y términos según la biblia/glosario y devuelve solo los "
+            "ids corregidos:\n"
+            f"{_segments_review_json(segment_list, include_source=False)}"
+        )
+        text, record = self._complete(
+            purpose=PURPOSE_NAME_REVIEW,
+            messages=[
+                {"role": "system", "content": self._review_names_system_prompt()},
+                {"role": "user", "content": user},
+            ],
+            max_tokens=max_tokens,
+        )
+        payload = _parse_json_payload(text, purpose=PURPOSE_NAME_REVIEW)
+        expected_ids = [segment.id for segment in segment_list]
+        issues: List[Dict[str, Any]] = []
+        corrections = _mapping_from_payload(
+            payload,
+            expected_ids,
+            purpose=PURPOSE_NAME_REVIEW,
+            require_all=False,
+            lenient=True,
+            issues=issues,
+        )
+        return AIFunctionResult(
+            data=self._filter_corrections(
+                corrections, segment_list, PURPOSE_NAME_REVIEW,
+                lenient=True, issues=issues,
+            ),
+            usages=[record],
+            issues=issues,
         )
 
     # ------------------------------------------------------------------
@@ -1122,11 +1270,71 @@ class LightNovelAI:
             usages=[record],
         )
 
+    def review_qa_partial(
+        self,
+        segments: Sequence[Segment],
+        *,
+        analysis: Any = None,
+        max_tokens: int = 4096,
+    ) -> AIFunctionResult:
+        """Como :meth:`review_qa`, ignorando entradas inválidas.
+
+        Acepta las correcciones válidas y anota en ``issues`` las claves/valores
+        inválidos (por ejemplo un valor que no sea texto) sin tirar todo el
+        lote. Un JSON inválido sigue lanzando ``LightNovelAIError``.
+        """
+        _require_max_tokens(max_tokens)
+        segment_list = _as_segment_list(
+            segments, purpose="review_qa", check_translation=True
+        )
+        characters, glossary, summary = _coerce_analysis(analysis)
+        if not segment_list:
+            return AIFunctionResult(data={}, usages=[])
+
+        analysis_block = _format_analysis_parts(characters, glossary, summary)
+        user = (
+            f"{analysis_block}\n\n"
+            "Revisa estos segmentos (json: id → {source, text}). 'source' es el "
+            "original y 'text' la traducción actual. Devuelve solo los ids "
+            "corregidos con el texto completo corregido:\n"
+            f"{_segments_review_json(segment_list, include_source=True)}"
+        )
+        text, record = self._complete(
+            purpose=PURPOSE_QA,
+            messages=[
+                {"role": "system", "content": self._review_qa_system_prompt()},
+                {"role": "user", "content": user},
+            ],
+            max_tokens=max_tokens,
+        )
+        payload = _parse_json_payload(text, purpose=PURPOSE_QA)
+        expected_ids = [segment.id for segment in segment_list]
+        issues: List[Dict[str, Any]] = []
+        corrections = _mapping_from_payload(
+            payload,
+            expected_ids,
+            purpose=PURPOSE_QA,
+            require_all=False,
+            lenient=True,
+            issues=issues,
+        )
+        return AIFunctionResult(
+            data=self._filter_corrections(
+                corrections, segment_list, PURPOSE_QA,
+                lenient=True, issues=issues,
+            ),
+            usages=[record],
+            issues=issues,
+        )
+
     def _filter_corrections(
         self,
         corrections: Mapping[int, str],
         segments: Sequence[Segment],
         purpose: str,
+        *,
+        lenient: bool = False,
+        issues: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[int, str]:
         result: Dict[int, str] = {}
         for segment in segments:
@@ -1135,6 +1343,12 @@ class LightNovelAI:
             value = corrections[segment.id]
             current = _review_text(segment)
             if current.strip() and not value.strip():
+                if lenient:
+                    if issues is not None:
+                        issues.append(
+                            {"type": "empty_translation", "id": segment.id}
+                        )
+                    continue
                 raise LightNovelAIError(
                     f"La corrección del id {segment.id} está vacía; no se permite "
                     "vaciar un segmento con texto."

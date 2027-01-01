@@ -310,7 +310,8 @@ class PipelineTests(unittest.TestCase):
 
     def _run(self, config, *, fake_google=None, engine=None, budget=1.0,
              credentials=None, stop_event=None, checkpoint_dir=None,
-             engine_factory=None):
+             engine_factory=None, retry_failed_only=False,
+             resume_checkpoint_path=None):
         logger = []
         google_calls = []
         engine_holder = {}
@@ -344,6 +345,8 @@ class PipelineTests(unittest.TestCase):
                 ai_engine_factory=factory,
                 stop_event=stop_event,
                 checkpoint_dir=checkpoint_dir,
+                retry_failed_only=retry_failed_only,
+                resume_checkpoint_path=resume_checkpoint_path,
             )
         return outcome, logger, google_calls, engine_holder
 
@@ -1071,9 +1074,260 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(self.output_path.is_file())
         self.assertEqual(second.report.by_function_calls.get("voice"), 4)
         self.assertTrue(
-            any("lote(s) ya completados" in line for line in second_logs)
+            any(
+                "ya traducidos o marcados se reutilizaron" in line
+                for line in second_logs
+            )
         )
         self.assertEqual(list(checkpoint_dir.glob("*.json")), [])
+
+    def test_partial_response_is_applied_and_only_missing_ids_are_retried(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        class PartialOnceEngine(FakeEngine):
+            def __init__(self, model_id):
+                super().__init__(model_id)
+                self._all_usages = []
+                self.partial_calls = []
+
+            @property
+            def usages(self):
+                return list(self._all_usages)
+
+            def translate_partial(
+                self, segments, *, analysis=None, context="", max_tokens=4096
+            ):
+                self.partial_calls.append([seg.id for seg in segments])
+                self._all_usages.append(
+                    UsageRecord(
+                        provider="deepseek",
+                        model=self.model_id,
+                        purpose="translation",
+                        usage=self.usage,
+                    )
+                )
+                if len(self.partial_calls) == 1:
+                    first = segments[0]
+                    return AIFunctionResult(
+                        {first.id: "Hola."},
+                        [],
+                        [{"type": "missing_id", "id": segments[-1].id}],
+                    )
+                return AIFunctionResult(
+                    {seg.id: "Hola." for seg in segments}, [], []
+                )
+
+        with mock.patch.object(pipeline, "AI_RETRY_DELAY_SECONDS", 0):
+            outcome, logs, _google, engines = self._run(
+                config, engine=PartialOnceEngine
+            )
+        engine = engines["engine"]
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
+        # Cap. 1 (3 segmentos): 1 aplicado y 2 reintentados; cap. 2 (2) completo.
+        self.assertEqual(len(engine.partial_calls), 3)
+        self.assertEqual(len(engine.partial_calls[0]), 3)
+        self.assertEqual(len(engine.partial_calls[2]), 2)
+        self.assertEqual(outcome.report.by_function_calls.get("voice"), 3)
+        self.assertTrue(any("lote parcial" in line for line in logs))
+
+    def test_failed_batches_are_split_for_next_attempt(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        class SplitUntilSingleEngine(FakeEngine):
+            def __init__(self, model_id):
+                super().__init__(model_id)
+                self._all_usages = []
+                self.batch_sizes = []
+
+            @property
+            def usages(self):
+                return list(self._all_usages)
+
+            def translate(self, segments, **kwargs):
+                self.batch_sizes.append(len(segments))
+                self._all_usages.append(
+                    UsageRecord(
+                        provider="deepseek",
+                        model=self.model_id,
+                        purpose="translation",
+                        usage=self.usage,
+                    )
+                )
+                if len(segments) > 1:
+                    raise LightNovelAIError(
+                        "La respuesta de la IA para 'translation' no cubre todos "
+                        "los ids; faltan: 1."
+                    )
+                return AIFunctionResult({segments[0].id: "Hola."}, [])
+
+        with mock.patch.object(pipeline, "TRANSLATION_SPLIT_MIN_SEGMENTS", 1), \
+             mock.patch.object(pipeline, "AI_RETRY_DELAY_SECONDS", 0):
+            outcome, logs, _google, engines = self._run(
+                config, engine=SplitUntilSingleEngine
+            )
+        engine = engines["engine"]
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
+        # Primer intento: lotes originales por capítulo (3 y 2). Después ya
+        # solo se envían lotes divididos y más pequeños (<= 2).
+        self.assertEqual(engine.batch_sizes[:2], [3, 2])
+        self.assertTrue(all(size <= 2 for size in engine.batch_sizes[2:]))
+        self.assertNotIn(3, engine.batch_sizes[1:])
+        self.assertTrue(any("reintentando" in line for line in logs))
+
+    def test_retry_failed_only_retries_only_failed_segments_from_checkpoint(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+        checkpoint_dir = self.tmp_path / "checkpoints"
+
+        class FailsChapterTwoEngine(FakeEngine):
+            def translate(self, segments, **kwargs):
+                if segments and segments[0].chapter_index == 1:
+                    raise LightNovelAIError(
+                        "La respuesta de la IA para 'translation' contiene el id "
+                        "999, que no se recibió."
+                    )
+                return super().translate(segments, **kwargs)
+
+        class RecordsIdsEngine(FakeEngine):
+            def __init__(self, model_id):
+                super().__init__(model_id)
+                self.sent = []
+
+            def translate(self, segments, **kwargs):
+                self.sent.append([seg.id for seg in segments])
+                return super().translate(segments, **kwargs)
+
+        with mock.patch.object(pipeline, "AI_RETRY_DELAY_SECONDS", 0):
+            first, first_logs, _google, _engines = self._run(
+                config,
+                checkpoint_dir=str(checkpoint_dir),
+                engine=FailsChapterTwoEngine,
+            )
+        self.assertEqual(first.status, STATUS_PARTIAL, first.error)
+        self.assertEqual(first.failed, 2)
+        self.assertTrue(self.output_path.is_file())
+        cps = list(checkpoint_dir.glob("*.json"))
+        self.assertEqual(len(cps), 1)
+        self.assertTrue(any("Checkpoint conservado" in line for line in first_logs))
+        self.assertEqual(len(first.failures), 1)
+        failure = first.failures[0]
+        self.assertEqual(failure["function"], "voice")
+        self.assertTrue(failure["retryable"])
+        self.assertEqual(failure["attempts"], 3)
+        self.assertIn("999", failure["reason"])
+        self.assertEqual(failure["error_type"], "unknown_ids")
+        self.assertEqual(len(failure["segment_ids"]), 2)
+
+        # Reanudar sin reintento explícito no vuelve a gastar en los fallidos.
+        second, second_logs, _google, second_engines = self._run(
+            config, checkpoint_dir=str(checkpoint_dir)
+        )
+        self.assertEqual(second.status, STATUS_PARTIAL, second.error)
+        self.assertEqual(second_engines, {})
+        self.assertEqual(second.report.calls, 0)
+        self.assertEqual(second.failed, 2)
+        self.assertTrue(any("Checkpoint recuperado" in line for line in second_logs))
+        self.assertTrue(cps[0].exists())
+
+        # Reintento explícito: solo los 2 segmentos fallidos del capítulo 2.
+        third, third_logs, _google, third_engines = self._run(
+            config,
+            checkpoint_dir=str(checkpoint_dir),
+            retry_failed_only=True,
+            resume_checkpoint_path=str(cps[0]),
+            engine=RecordsIdsEngine,
+        )
+        self.assertEqual(third.status, STATUS_DONE, third.error)
+        self.assertTrue(self.output_path.is_file())
+        self.assertEqual(third_engines["engine"].sent, [[3, 4]])
+        self.assertEqual(third.report.by_function_calls.get("voice"), 1)
+        self.assertEqual(third.failures, [])
+        self.assertTrue(any("Reintento de fallidos" in line for line in third_logs))
+        self.assertEqual(list(checkpoint_dir.glob("*.json")), [])
+
+    def test_retry_failed_with_google_config_reuses_other_phases(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+        checkpoint_dir = self.tmp_path / "checkpoints"
+
+        class FailsChapterTwoEngine(FakeEngine):
+            def translate(self, segments, **kwargs):
+                if segments and segments[0].chapter_index == 1:
+                    raise LightNovelAIError(
+                        "La respuesta de la IA para 'translation' contiene el id "
+                        "999, que no se recibió."
+                    )
+                return super().translate(segments, **kwargs)
+
+        with mock.patch.object(pipeline, "AI_RETRY_DELAY_SECONDS", 0):
+            first, _logs, _google, _engines = self._run(
+                config,
+                checkpoint_dir=str(checkpoint_dir),
+                engine=FailsChapterTwoEngine,
+            )
+        self.assertEqual(first.status, STATUS_PARTIAL, first.error)
+        checkpoint = next(checkpoint_dir.glob("*.json"))
+
+        google_config = config.with_function(
+            "voice",
+            FunctionSetting(method="google", model_id=None, fallback="none"),
+        )
+        google_calls = []
+
+        def fake_google(texts, *args, **kwargs):
+            google_calls.append(list(texts))
+            stats = kwargs.get("stats")
+            if stats is not None:
+                stats.total = len(texts)
+                stats.failed = 0
+                stats.cancelled = False
+            return [f"Google {i + 1}" for i in range(len(texts))]
+
+        def must_not_create_engine(*args, **kwargs):
+            raise AssertionError("El reintento con Google no debe llamar a la IA")
+
+        outcome, logs, _unused, engines = self._run(
+            google_config,
+            checkpoint_dir=str(checkpoint_dir),
+            retry_failed_only=True,
+            resume_checkpoint_path=str(checkpoint),
+            engine_factory=must_not_create_engine,
+            fake_google=fake_google,
+        )
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
+        self.assertEqual(len(google_calls), 1)
+        self.assertEqual(len(google_calls[0]), 2)
+        self.assertEqual(outcome.report.calls, 0)
+        self.assertEqual(outcome.failed, 0)
+        self.assertEqual(engines, {})
+        self.assertEqual(list(checkpoint_dir.glob("*.json")), [])
+
+    def test_retry_failed_only_without_checkpoint_fails_before_spending(self):
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        def must_not_create_engine(*args, **kwargs):
+            raise AssertionError("No debe crear motor sin checkpoint")
+
+        outcome, logs, google_calls, engines = self._run(
+            config,
+            checkpoint_dir=str(self.tmp_path / "vacio"),
+            retry_failed_only=True,
+            resume_checkpoint_path=str(self.tmp_path / "no-existe.json"),
+            engine_factory=must_not_create_engine,
+        )
+        self.assertEqual(outcome.status, STATUS_FAILED)
+        self.assertIn("checkpoint", (outcome.error or "").lower())
+        self.assertEqual(outcome.report.calls, 0)
+        self.assertEqual(engines, {})
+        self.assertFalse(self.output_path.exists())
 
     def test_cancel_during_translation_preserves_existing_output(self):
         config = resolve_preset("google_100", [])

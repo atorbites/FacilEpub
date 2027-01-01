@@ -501,11 +501,12 @@ class LightNovelDialog(QDialog):
         if self._providers:
             notice_text = (
                 "La IA solo se ofrece en las funciones que la permiten. "
-                "Cada llamada IA reintenta automáticamente hasta 2 veces los "
-                "fallos transitorios antes de aplicar el respaldo; cada "
-                "reintento consume tokens y cuenta para el presupuesto. "
-                "«Igual que narración» en metadatos usa el método, modelo y "
-                "respaldo de narración; no admite valores propios."
+                "Cada llamada IA reintenta hasta 2 veces los fallos transitorios "
+                "antes de aplicar el respaldo; las respuestas incompletas "
+                "aprovechan las traducciones válidas y los reintentos pueden "
+                "dividir el lote. Cada intento consume tokens y cuenta para el "
+                "presupuesto. «Igual que narración» en metadatos usa el método, "
+                "modelo y respaldo de narración; no admite valores propios."
             )
             notice_color = "#555555;"
         else:

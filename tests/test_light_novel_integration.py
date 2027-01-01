@@ -20,11 +20,25 @@ from PySide6.QtWidgets import QApplication, QDialog
 
 from src import gui_pyside
 from src import light_novel_dialog
-from src.light_novel_core import resolve_preset
+from src.light_novel_core import FunctionSetting, resolve_preset
 from src.light_novel_dialog import LightNovelSelection
 from src.light_novel_epub import extract_light_novel
 from src.gui_pyside import TranslatorWorker, WorkerSignals
-from src.results import STATUS_CANCELLED, STATUS_DONE, STATUS_FAILED, STATUS_PARTIAL
+from src.light_novel_failure_dialog import (
+    ACTION_RETRY_CONFIG,
+    ACTION_RETRY_GOOGLE,
+    ACTION_RETRY_SAME,
+    LightNovelFailureDialog,
+    format_failure_report,
+)
+from src.results import (
+    STATUS_CANCELLED,
+    STATUS_DONE,
+    STATUS_FAILED,
+    STATUS_PARTIAL,
+    BatchResult,
+    FileResult,
+)
 
 
 def _make_epub(path: Path) -> None:
@@ -376,6 +390,72 @@ class WorkerLightNovelTests(unittest.TestCase):
             [STATUS_CANCELLED, STATUS_CANCELLED],
         )
 
+    def test_worker_forwards_retry_flags_and_propagates_failures(self):
+        from types import SimpleNamespace
+
+        checkpoint_dir = self.tmp / "checkpoints"
+        checkpoint_dir.mkdir()
+        checkpoint = checkpoint_dir / "cp.json"
+        checkpoint.write_text("{}", encoding="utf-8")
+        config = resolve_preset("google_100", [])
+        options = {
+            "model": "Novela ligera",
+            "output_same": True,
+            "output_custom_dirs": [],
+            "output_custom_enabled": [],
+            "source_languages": {str(self.source): "Japanese"},
+            "max_workers": 1,
+            "light_novel": {
+                "config": config,
+                "provider_credentials": {},
+                "provider_base_urls": {},
+                "max_budget_usd": 1.0,
+                "checkpoint_dir": str(checkpoint_dir),
+                "retry_failed_only": True,
+                "resume_checkpoint_path": str(checkpoint),
+            },
+        }
+        seen_kwargs = {}
+        failure = {
+            "function": "voice",
+            "function_label": "Traducción de voz de personaje",
+            "segment_ids": [1, 2],
+            "count": 2,
+            "reason": "faltan ids",
+            "attempts": 3,
+            "retryable": True,
+            "error_type": "missing_ids",
+            "error_label": "faltan ids en la respuesta",
+        }
+
+        def fake_pipeline(input_file, output_path, config, **kwargs):
+            seen_kwargs.update(kwargs)
+            Path(output_path).write_bytes(b"epub-falso")
+            return SimpleNamespace(
+                status=STATUS_PARTIAL,
+                error=None,
+                total=5,
+                failed=2,
+                report=SimpleNamespace(total_usd=0.01),
+                failures=[failure],
+                checkpoint_path=str(checkpoint),
+            )
+
+        signals = WorkerSignals()
+        received = []
+        signals.finished.connect(received.append)
+        worker = TranslatorWorker([str(self.source)], options, signals)
+        with mock.patch(
+            "src.light_novel_pipeline.run_light_novel_translation",
+            side_effect=fake_pipeline,
+        ):
+            worker.run()
+        result = received[0].files[0]
+        self.assertIs(seen_kwargs.get("retry_failed_only"), True)
+        self.assertEqual(seen_kwargs.get("resume_checkpoint_path"), str(checkpoint))
+        self.assertEqual(result.failures, [failure])
+        self.assertEqual(result.checkpoint_path, str(checkpoint))
+
     def test_worker_maps_partial_and_failed_light_novel_results(self):
         from types import SimpleNamespace
 
@@ -668,6 +748,241 @@ class AppLightNovelIntegrationTests(unittest.TestCase):
         saved = json.loads(config_path.read_text(encoding="utf-8"))
         self.assertEqual(saved["light_novel_budget_usd"], "unlimited")
 
+    def _install_retry_context(self, app):
+        config = resolve_preset(
+            "ai_quality", ["alibaba", "deepseek"], preferred_provider="alibaba"
+        )
+        checkpoint = self.tmp / "retry-checkpoint.json"
+        checkpoint.write_text("{}", encoding="utf-8")
+        options = {
+            "model": "Novela ligera",
+            "output_same": True,
+            "output_custom_dirs": [],
+            "output_custom_enabled": [],
+            "source_languages": {str(self.source): "Japanese"},
+            "max_workers": 1,
+            "google_rate_delay": 0.0,
+            "fallback_output_dirs": [str(self.tmp)],
+            "light_novel": {
+                "config": config,
+                "provider_credentials": {
+                    "alibaba": "sk-prueba-alibaba-5678",
+                    "deepseek": "sk-prueba-deepseek-1234",
+                },
+                "provider_base_urls": {
+                    "alibaba": "https://ws.ejemplo.maas.aliyuncs.com/compatible-mode/v1"
+                },
+                "max_budget_usd": 0.75,
+                "checkpoint_dir": str(self.tmp / "checkpoints"),
+            },
+        }
+        failures = [
+            {
+                "function": "voice",
+                "function_label": "Traducción de voz de personaje",
+                "segment_ids": [3518, 3519],
+                "count": 2,
+                "reason": "La respuesta de la IA contiene el id 3574, que no se recibió.",
+                "attempts": 3,
+                "retryable": True,
+                "error_type": "unknown_ids",
+                "error_label": "la IA devolvió ids que no se enviaron",
+            },
+            {
+                "function": "narration",
+                "function_label": "Traducción de narración",
+                "segment_ids": [1435, 1437],
+                "count": 2,
+                "reason": "La respuesta de la IA contiene el id 1547, que no se recibió.",
+                "attempts": 3,
+                "retryable": True,
+                "error_type": "unknown_ids",
+                "error_label": "la IA devolvió ids que no se enviaron",
+            },
+            {
+                "function": "qa",
+                "function_label": "QA final",
+                "segment_ids": [46],
+                "count": 1,
+                "reason": "El valor del id 46 debe ser una cadena de texto.",
+                "attempts": 3,
+                "retryable": False,
+                "error_type": "invalid_type",
+                "error_label": "valor con tipo inválido",
+            },
+        ]
+        app.ai_provider_settings = {
+            "alibaba": {
+                "base_url": "https://ws.ejemplo.maas.aliyuncs.com/compatible-mode/v1"
+            }
+        }
+        app._last_light_novel_run = {
+            "files": [str(self.source)],
+            "options": options,
+            "failures": failures,
+            "checkpoint_path": str(checkpoint),
+            "active": False,
+        }
+        return config, checkpoint, options, failures
+
+    def test_retry_failed_same_config_uses_checkpoint(self):
+        app = self.make_app()
+        config, checkpoint, options, _failures = self._install_retry_context(app)
+        workers = []
+        logs = []
+        app.signals.log.connect(lambda message, color: logs.append(message))
+
+        class FakeWorker:
+            def __init__(self, files, options, signals):
+                self.files = files
+                self.options = options
+                self.signals = signals
+                self.started = False
+                workers.append(self)
+
+            def start(self):
+                self.started = True
+
+        with mock.patch.object(gui_pyside, "TranslatorWorker", FakeWorker):
+            app._retry_light_novel(ACTION_RETRY_SAME)
+        self.assertEqual(len(workers), 1)
+        worker = workers[0]
+        self.assertTrue(worker.started)
+        light = worker.options["light_novel"]
+        self.assertIs(light["retry_failed_only"], True)
+        self.assertEqual(light["resume_checkpoint_path"], str(checkpoint))
+        self.assertEqual(light["config"].to_dict(), config.to_dict())
+        self.assertEqual(light["max_budget_usd"], 0.75)
+        self.assertEqual(worker.files, [str(self.source)])
+        self.assertTrue(app._last_light_novel_run["active"])
+        self.assertTrue(any("Reintento de fallidos" in line for line in logs))
+
+    def test_retry_failed_google_changes_only_failed_functions_and_does_not_persist(self):
+        app = self.make_app()
+        config, checkpoint, _options, _failures = self._install_retry_context(app)
+        app.light_novel_config = config.to_dict()
+        workers = []
+
+        class FakeWorker:
+            def __init__(self, files, options, signals):
+                self.files = files
+                self.options = options
+                self.signals = signals
+                workers.append(self)
+
+            def start(self):
+                pass
+
+        with mock.patch.object(gui_pyside, "TranslatorWorker", FakeWorker):
+            app._retry_light_novel(ACTION_RETRY_GOOGLE)
+        self.assertEqual(len(workers), 1)
+        new_config = workers[0].options["light_novel"]["config"]
+        self.assertEqual(new_config.setting("voice").method, "google")
+        self.assertEqual(new_config.setting("narration").method, "google")
+        self.assertEqual(new_config.coverage, "custom")
+        self.assertEqual(
+            workers[0].options["light_novel"]["resume_checkpoint_path"],
+            str(checkpoint),
+        )
+        # El preset guardado del usuario no se sobrescribe con el temporal.
+        self.assertEqual(app.light_novel_config["preset_id"], "ai_quality")
+        self.assertEqual(app.light_novel_config["coverage"], "ai")
+
+    def test_retry_failed_with_edited_config_persists_selection(self):
+        app = self.make_app()
+        config, checkpoint, _options, _failures = self._install_retry_context(app)
+        app.light_novel_config = config.to_dict()
+        new_config = config.with_function(
+            "voice",
+            FunctionSetting(
+                method="ai", model_id="deepseek-flash", fallback="google"
+            ),
+        )
+        selection = LightNovelSelection(
+            config=new_config,
+            preferred_provider="deepseek",
+            max_budget_usd=0.25,
+            estimate_usd=0.05,
+            custom=True,
+        )
+        dialog_calls = []
+
+        class FakeDialog:
+            def __init__(self, parent, **kwargs):
+                dialog_calls.append(kwargs)
+
+            def exec_(self):
+                return QDialog.Accepted
+
+            def selection(self):
+                return selection
+
+        workers = []
+
+        class FakeWorker:
+            def __init__(self, files, options, signals):
+                self.files = files
+                self.options = options
+                self.signals = signals
+                workers.append(self)
+
+            def start(self):
+                pass
+
+        with mock.patch.object(
+            light_novel_dialog, "LightNovelDialog", FakeDialog
+        ), mock.patch.object(gui_pyside, "TranslatorWorker", FakeWorker):
+            app._retry_light_novel(ACTION_RETRY_CONFIG)
+        self.assertEqual(len(dialog_calls), 1)
+        self.assertEqual(dialog_calls[0]["saved_config"]["preset_id"], "ai_quality")
+        self.assertEqual(len(workers), 1)
+        light = workers[0].options["light_novel"]
+        self.assertEqual(light["config"].setting("voice").fallback, "google")
+        self.assertEqual(light["max_budget_usd"], 0.25)
+        self.assertEqual(light["resume_checkpoint_path"], str(checkpoint))
+        self.assertEqual(app.light_novel_config["preset_id"], "custom")
+        self.assertEqual(app.light_novel_preferred_provider, "deepseek")
+        self.assertEqual(app.light_novel_budget_usd, 0.25)
+
+    def test_light_novel_finish_stores_failures_and_enables_retry(self):
+        app = self.make_app()
+        _config, checkpoint, _options, failures = self._install_retry_context(app)
+        app._last_light_novel_run["active"] = True
+        app._last_light_novel_run["failures"] = []
+        result = BatchResult(
+            status=STATUS_PARTIAL,
+            files=[
+                FileResult(
+                    input_path=str(self.source),
+                    status=STATUS_PARTIAL,
+                    failures=failures,
+                    checkpoint_path=str(checkpoint),
+                )
+            ],
+        )
+        with mock.patch.object(
+            app, "_show_light_novel_failure_dialog"
+        ) as show_dialog:
+            app._on_light_novel_finished(result)
+        show_dialog.assert_called_once()
+        self.assertFalse(app._last_light_novel_run["active"])
+        self.assertEqual(app._last_light_novel_run["failures"], failures)
+        self.assertEqual(
+            app._last_light_novel_run["checkpoint_path"], str(checkpoint)
+        )
+        self.assertTrue(app.retry_ln_btn.isEnabled())
+
+    def test_retry_failed_without_checkpoint_does_not_start_worker(self):
+        app = self.make_app()
+        _config, checkpoint, _options, _failures = self._install_retry_context(app)
+        checkpoint.unlink()
+        with mock.patch.object(gui_pyside, "TranslatorWorker") as worker_cls, \
+             mock.patch.object(gui_pyside.QMessageBox, "warning") as warning:
+            app._retry_light_novel(ACTION_RETRY_SAME)
+        worker_cls.assert_not_called()
+        warning.assert_called_once()
+        self.assertFalse(app.retry_ln_btn.isEnabled())
+
     def test_open_light_novel_rejects_pdf_in_batch(self):
         app = self.make_app()
         pdf = self.tmp / "extra.pdf"
@@ -677,6 +992,72 @@ class AppLightNovelIntegrationTests(unittest.TestCase):
             app.open_light_novel()
         warning.assert_called_once()
         self.assertIsNone(app.current_worker)
+
+
+class FailureDialogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.qapp = QApplication.instance() or QApplication([])
+
+    def _failures(self):
+        return [
+            {
+                "function": "voice",
+                "function_label": "Traducción de voz de personaje",
+                "segment_ids": [3518, 3519],
+                "count": 2,
+                "reason": "La respuesta de la IA contiene el id 3574, que no se recibió.",
+                "attempts": 3,
+                "retryable": True,
+                "error_type": "unknown_ids",
+                "error_label": "la IA devolvió ids que no se enviaron",
+            },
+            {
+                "function": "qa",
+                "function_label": "QA final",
+                "segment_ids": [46],
+                "count": 1,
+                "reason": "El valor del id 46 debe ser una cadena de texto.",
+                "attempts": 3,
+                "retryable": False,
+                "error_type": "invalid_type",
+                "error_label": "valor con tipo inválido",
+            },
+        ]
+
+    def test_format_failure_report_shows_reasons_type_and_ids(self):
+        text = format_failure_report(self._failures())
+        self.assertIn("Reintentable", text)
+        self.assertIn("Informativo", text)
+        self.assertIn("Traducción de voz de personaje", text)
+        self.assertIn("ids que no se enviaron", text)
+        self.assertIn("3518", text)
+        self.assertIn("intentos: 3", text)
+        self.assertIn("QA final", text)
+        self.assertIn("tipo inválido", text)
+
+    def test_dialog_actions_and_disabled_buttons(self):
+        dialog = LightNovelFailureDialog(None, self._failures())
+        self.addCleanup(dialog.deleteLater)
+        self.assertTrue(dialog.retry_same_button.isEnabled())
+        self.assertTrue(dialog.retry_config_button.isEnabled())
+        self.assertTrue(dialog.retry_google_button.isEnabled())
+        dialog.retry_google_button.click()
+        self.assertEqual(dialog.action, ACTION_RETRY_GOOGLE)
+
+        dialog_same = LightNovelFailureDialog(None, self._failures())
+        self.addCleanup(dialog_same.deleteLater)
+        dialog_same.retry_same_button.click()
+        self.assertEqual(dialog_same.action, ACTION_RETRY_SAME)
+
+        only_info = [self._failures()[1]]
+        dialog2 = LightNovelFailureDialog(None, only_info)
+        self.addCleanup(dialog2.deleteLater)
+        self.assertFalse(dialog2.retry_same_button.isEnabled())
+        self.assertFalse(dialog2.retry_config_button.isEnabled())
+        self.assertFalse(dialog2.retry_google_button.isEnabled())
+        dialog2.retry_same_button.click()
+        self.assertEqual(dialog2.action, "close")
 
 
 if __name__ == "__main__":

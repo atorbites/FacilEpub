@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, QObject, Signal, QSize
 from PySide6.QtGui import QIcon, QColor
+import copy
 import html
 import random
 import re
@@ -40,6 +41,13 @@ from .app_data import (
     resolve_app_data_dir,
 )
 from .ai_providers_dialog import AIProvidersDialog
+from .light_novel_failure_dialog import (
+    ACTION_CLOSE,
+    ACTION_RETRY_CONFIG,
+    ACTION_RETRY_GOOGLE,
+    ACTION_RETRY_SAME,
+    LightNovelFailureDialog,
+)
 from .results import (
     BatchResult,
     FileResult,
@@ -637,6 +645,8 @@ class TranslatorWorker(threading.Thread):
             first_dir = uniq_out_paths[0]
             first_dir.mkdir(parents=True, exist_ok=True)
             first_out_path = first_dir / output_filename
+            ln_failures = []
+            ln_checkpoint_path = None
 
             if ext == '.epub':
                 chapter_titles = []
@@ -702,10 +712,18 @@ class TranslatorWorker(threading.Thread):
                         google_rate_delay=self.options.get('google_rate_delay'),
                         max_workers=self.options.get('max_workers'),
                         checkpoint_dir=light_novel_options.get('checkpoint_dir'),
+                        retry_failed_only=bool(
+                            light_novel_options.get('retry_failed_only')
+                        ),
+                        resume_checkpoint_path=light_novel_options.get(
+                            'resume_checkpoint_path'
+                        ),
                     )
                     report = getattr(outcome, 'report', None)
                     spent = float(getattr(report, 'total_usd', 0.0) or 0.0)
                     self._ln_spent += spent
+                    ln_failures = list(getattr(outcome, 'failures', []) or [])
+                    ln_checkpoint_path = getattr(outcome, 'checkpoint_path', None)
                 else:
                     outcome = translate_epub(
                         str(input_path),
@@ -796,6 +814,8 @@ class TranslatorWorker(threading.Thread):
                     error=error or "Cancelado por el usuario",
                     total=total,
                     failed=failed,
+                    failures=list(ln_failures),
+                    checkpoint_path=ln_checkpoint_path,
                 )
             if base_status == STATUS_FAILED:
                 err = error or "La traducción falló."
@@ -806,6 +826,8 @@ class TranslatorWorker(threading.Thread):
                     error=err,
                     total=total,
                     failed=failed,
+                    failures=list(ln_failures),
+                    checkpoint_path=ln_checkpoint_path,
                 )
             if not first_out_path.is_file():
                 return FileResult(
@@ -814,6 +836,8 @@ class TranslatorWorker(threading.Thread):
                     error="No se encontró el archivo de salida tras la traducción.",
                     total=total,
                     failed=failed,
+                    failures=list(ln_failures),
+                    checkpoint_path=ln_checkpoint_path,
                 )
 
             self.signals.log.emit(f"Saved: {first_out_path}", "green")
@@ -857,10 +881,18 @@ class TranslatorWorker(threading.Thread):
                 total=total,
                 failed=failed,
                 copies=copies,
+                failures=list(ln_failures),
+                checkpoint_path=ln_checkpoint_path,
             )
         except Exception as e:
             self.signals.log.emit(f"Error: {e}", "red")
-            return FileResult(input_path=file, status=STATUS_FAILED, error=str(e))
+            return FileResult(
+                input_path=file,
+                status=STATUS_FAILED,
+                error=str(e),
+                failures=list(locals().get("ln_failures") or []),
+                checkpoint_path=locals().get("ln_checkpoint_path"),
+            )
 
     def run(self):
         results = []
@@ -1084,6 +1116,7 @@ class App(QMainWindow):
         self.light_novel_config = None
         self.light_novel_preferred_provider = None
         self.light_novel_budget_usd = None
+        self._last_light_novel_run = None
         self._config_error_message = None
 
         central = QWidget()
@@ -1213,6 +1246,16 @@ class App(QMainWindow):
         )
         self.light_novel_btn.clicked.connect(self.open_light_novel)
         left_layout.addWidget(self.light_novel_btn)
+
+        # Reintento selectivo de los lotes fallidos de la última ejecución.
+        self.retry_ln_btn = QPushButton("Reintentar fallidos")
+        self.retry_ln_btn.setEnabled(False)
+        self.retry_ln_btn.setToolTip(
+            "Reintentar solo los segmentos de novela ligera que quedaron sin "
+            "traducir en la última ejecución, sin repetir lo ya pagado."
+        )
+        self.retry_ln_btn.clicked.connect(self._show_light_novel_failure_dialog)
+        left_layout.addWidget(self.retry_ln_btn)
 
         # --- Ollama specific options (initially hidden) ---
         self.ollama_options_widget = QWidget()
@@ -1743,6 +1786,7 @@ class App(QMainWindow):
 
         # initialize progress tracking for all files
         self.file_progress_status = {i: {'percent': 0, 'status': 'En espera'} for i in range(len(files))}
+        self.retry_ln_btn.setEnabled(False)
 
         self.worker = TranslatorWorker(files, options, self.signals)
         self.current_worker = self.worker
@@ -1789,6 +1833,10 @@ class App(QMainWindow):
         else:
             self.signals.log.emit(message, "red")
             QMessageBox.warning(self, title, message)
+
+        # Novela ligera: ofrecer reintento selectivo si quedaron lotes fallidos.
+        self._on_light_novel_finished(result)
+        self._refresh_retry_button()
 
     def _shutdown_analysis_pool(self):
         try:
@@ -2893,6 +2941,17 @@ class App(QMainWindow):
             },
         }
 
+        self._start_light_novel_worker(
+            files,
+            options,
+            log_message=(
+                f"Modo novela ligera: preset {selection.config.preset_id} "
+                f"(estimado previo US${selection.estimate_usd:.6f})."
+            ),
+        )
+
+    def _start_light_novel_worker(self, files, options, log_message=None):
+        """Lanza el worker de novela ligera guardando el contexto de reintento."""
         self._closing = False
         self.progress.setVisible(True)
         self.progress.setRange(0, 100)
@@ -2900,18 +2959,257 @@ class App(QMainWindow):
         self._set_controls_enabled(False)
         self.cancel_btn.setText("Cancelar")
         self.cancel_btn.setEnabled(True)
+        self.retry_ln_btn.setEnabled(False)
         self.file_progress_status = {
             i: {'percent': 0, 'status': 'En espera'} for i in range(len(files))
         }
-
-        self.signals.log.emit(
-            f"Modo novela ligera: preset {selection.config.preset_id} "
-            f"(estimado previo US${selection.estimate_usd:.6f}).",
-            "blue",
-        )
+        self._last_light_novel_run = {
+            "files": list(files),
+            "options": copy.deepcopy(options),
+            "failures": [],
+            "checkpoint_path": None,
+            "active": True,
+        }
+        if log_message:
+            self.signals.log.emit(log_message, "blue")
         self.worker = TranslatorWorker(files, options, self.signals)
         self.current_worker = self.worker
         self.worker.start()
+
+    @staticmethod
+    def _light_novel_failures_from_result(result):
+        """Extrae fallos y checkpoint de un BatchResult de novela ligera."""
+        if not isinstance(result, BatchResult):
+            return [], None
+        failures = []
+        checkpoint_path = None
+        for file_result in result.files:
+            entries = getattr(file_result, "failures", None) or []
+            for entry in entries:
+                if isinstance(entry, dict):
+                    failures.append(entry)
+            path = getattr(file_result, "checkpoint_path", None)
+            if path:
+                checkpoint_path = path
+        return failures, checkpoint_path
+
+    def _refresh_retry_button(self):
+        context = getattr(self, "_last_light_novel_run", None)
+        enabled = False
+        if (
+            isinstance(context, dict)
+            and getattr(self, "current_worker", None) is None
+        ):
+            failures = context.get("failures") or []
+            checkpoint_path = context.get("checkpoint_path")
+            if (
+                checkpoint_path
+                and Path(checkpoint_path).is_file()
+                and any(item.get("retryable") for item in failures)
+            ):
+                enabled = True
+        try:
+            self.retry_ln_btn.setEnabled(enabled)
+        except Exception:
+            pass
+
+    def _on_light_novel_finished(self, result):
+        """Guarda los fallos de la última ejecución y ofrece reintentar."""
+        context = getattr(self, "_last_light_novel_run", None)
+        if not isinstance(context, dict) or not context.get("active"):
+            return
+        context["active"] = False
+        failures, checkpoint_path = self._light_novel_failures_from_result(result)
+        context["failures"] = failures
+        if checkpoint_path:
+            context["checkpoint_path"] = checkpoint_path
+        if not failures:
+            self._last_light_novel_run = None
+        self._refresh_retry_button()
+        if (
+            any(item.get("retryable") for item in failures)
+            and context.get("checkpoint_path")
+        ):
+            self._show_light_novel_failure_dialog()
+
+    def _show_light_novel_failure_dialog(self):
+        """Muestra el diálogo de fallos de la última ejecución."""
+        context = getattr(self, "_last_light_novel_run", None)
+        if not isinstance(context, dict) or not context.get("failures"):
+            return
+        if getattr(self, "current_worker", None) is not None:
+            QMessageBox.warning(
+                self,
+                "FacilEpub",
+                "Ya hay una traducción en curso. Espera a que termine o cancélala.",
+            )
+            return
+        dialog = LightNovelFailureDialog(self, context.get("failures") or [])
+        dialog.exec_()
+        action = getattr(dialog, "action", ACTION_CLOSE)
+        if action in (
+            ACTION_RETRY_SAME,
+            ACTION_RETRY_GOOGLE,
+            ACTION_RETRY_CONFIG,
+        ):
+            self._retry_light_novel(action)
+
+    def _retry_light_novel(self, action):
+        """Reintenta solo los segmentos sin traducir desde el checkpoint."""
+        context = getattr(self, "_last_light_novel_run", None)
+        if not isinstance(context, dict):
+            return
+        if getattr(self, "current_worker", None) is not None:
+            QMessageBox.warning(
+                self,
+                "FacilEpub",
+                "Ya hay una traducción en curso. Espera a que termine o cancélala.",
+            )
+            return
+        failures = [
+            item
+            for item in (context.get("failures") or [])
+            if isinstance(item, dict)
+        ]
+        retryable = [item for item in failures if item.get("retryable")]
+        checkpoint_path = context.get("checkpoint_path")
+        if not checkpoint_path or not Path(checkpoint_path).is_file():
+            QMessageBox.warning(
+                self,
+                "Reintentar fallidos",
+                "No se encontró el checkpoint de esta ejecución. No se puede "
+                "reintentar solo lo fallido; repite la traducción completa si "
+                "lo necesitas.",
+            )
+            self._refresh_retry_button()
+            return
+        files = list(context.get("files") or [])
+        options = copy.deepcopy(context.get("options") or {})
+        light = options.get("light_novel") if isinstance(options, dict) else None
+        if not files or not isinstance(light, dict):
+            return
+        config = light.get("config")
+        if action in (ACTION_RETRY_SAME, ACTION_RETRY_GOOGLE) and not retryable:
+            QMessageBox.information(
+                self,
+                "Reintentar fallidos",
+                "No hay segmentos de traducción reintentables en la última "
+                "ejecución.",
+            )
+            return
+
+        if action == ACTION_RETRY_CONFIG:
+            from .light_novel_dialog import LightNovelDialog
+
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                book_stats = self._light_novel_book_stats(files)
+                usable, credentials, base_urls = self._collect_usable_ai_providers()
+            finally:
+                QApplication.restoreOverrideCursor()
+            dialog = LightNovelDialog(
+                self,
+                configured_providers=usable,
+                book_stats=book_stats,
+                saved_config=config.to_dict() if config is not None else None,
+                preferred_provider=self.light_novel_preferred_provider,
+                max_budget_usd=self.light_novel_budget_usd,
+            )
+            if dialog.exec_() != QDialog.Accepted:
+                return
+            try:
+                selection = dialog.selection()
+            except Exception as exc:
+                detail = str(exc)
+                if len(detail) > 300:
+                    detail = detail[:300] + "…"
+                QMessageBox.warning(
+                    self,
+                    "Modo novela ligera",
+                    f"Configuración no válida:\n{detail}",
+                )
+                return
+            light["config"] = selection.config
+            light["max_budget_usd"] = selection.max_budget_usd
+            if credentials:
+                merged_credentials = dict(
+                    light.get("provider_credentials") or {}
+                )
+                merged_credentials.update(credentials)
+                light["provider_credentials"] = merged_credentials
+                merged_urls = dict(light.get("provider_base_urls") or {})
+                merged_urls.update(base_urls)
+                light["provider_base_urls"] = merged_urls
+            self.light_novel_config = selection.config.to_dict()
+            self.light_novel_preferred_provider = selection.preferred_provider
+            self.light_novel_budget_usd = (
+                float("inf")
+                if selection.max_budget_usd is None
+                else float(selection.max_budget_usd)
+            )
+            try:
+                self.save_preferences()
+            except Exception:
+                pass
+        else:
+            usable, credentials, base_urls = self._collect_usable_ai_providers()
+            if credentials:
+                merged_credentials = dict(
+                    light.get("provider_credentials") or {}
+                )
+                merged_credentials.update(credentials)
+                light["provider_credentials"] = merged_credentials
+                merged_urls = dict(light.get("provider_base_urls") or {})
+                merged_urls.update(base_urls)
+                light["provider_base_urls"] = merged_urls
+            if action == ACTION_RETRY_GOOGLE:
+                from .light_novel_core import FunctionSetting
+
+                retry_functions = {
+                    item.get("function") for item in retryable
+                }
+                new_config = config
+                for function in ("voice", "narration"):
+                    if function in retry_functions:
+                        new_config = new_config.with_function(
+                            function,
+                            FunctionSetting(
+                                method="google", model_id=None, fallback="none"
+                            ),
+                        )
+                if new_config is config:
+                    QMessageBox.warning(
+                        self,
+                        "Reintentar fallidos",
+                        "Los fallos actuales no son de traducción de voz ni "
+                        "narración; usa «Reintentar con otra configuración…».",
+                    )
+                    return
+                light["config"] = new_config
+
+        light["retry_failed_only"] = True
+        light["resume_checkpoint_path"] = str(checkpoint_path)
+        light.setdefault(
+            "checkpoint_dir", str(self.data_dir / "checkpoints")
+        )
+        segment_count = sum(
+            int(item.get("count") or len(item.get("segment_ids") or []))
+            for item in retryable
+        )
+        if action == ACTION_RETRY_GOOGLE:
+            detail = "con Google para los lotes fallidos"
+        elif action == ACTION_RETRY_CONFIG:
+            detail = "con la configuración elegida"
+        else:
+            detail = "con la misma configuración"
+        self._start_light_novel_worker(
+            files,
+            options,
+            log_message=(
+                f"Reintento de fallidos {detail}: {segment_count} segmento(s) "
+                "pendientes; no se repetirán las fases ya completadas."
+            ),
+        )
 
     def configure_model(self):
         """Configura URLs no secretas; las API keys van en Proveedores de IA."""

@@ -79,10 +79,16 @@ class AnalysisResult:
 
 @dataclass
 class AIFunctionResult:
-    """Resultado de una función IA: datos + uso real de todas sus llamadas."""
+    """Resultado de una función IA: datos + uso real de todas sus llamadas.
+
+    ``issues`` recoge, en las funciones que admiten respuesta parcial, los
+    motivos por los que algunos ids quedaron fuera (id faltante, id no enviado,
+    clave o valor inválido, traducción vacía). Nunca contiene secretos.
+    """
 
     data: Any
     usages: List[UsageRecord] = field(default_factory=list)
+    issues: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
