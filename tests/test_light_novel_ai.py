@@ -1414,5 +1414,34 @@ class UsageAndErrorTests(unittest.TestCase):
         self.assertNotIn("api_key", message.lower())
 
 
+class MarkerPromptTests(unittest.TestCase):
+    def test_translation_prompt_requires_exact_image_markers(self):
+        engine, client = engine_with_payload({"1": "Hola [[[IMG:1]]]"})
+        engine.translate([seg(1, "Hola [[[IMG:1]]]")])
+        prompt = client.calls[-1]["messages"][0]["content"]
+        self.assertIn("[[[IMG:1]]]", prompt)
+        self.assertIn("marcadores", prompt.lower())
+        self.assertIn("exactamente", prompt.lower())
+
+    def test_review_and_qa_prompts_require_exact_image_markers(self):
+        for method_name in ("review_names", "review_qa"):
+            with self.subTest(method=method_name):
+                engine, client = engine_with_payload({"1": "Hola [[[IMG:1]]]"})
+                method = getattr(engine, method_name)
+                method(
+                    [
+                        seg(
+                            1,
+                            "Hola [[[IMG:1]]]",
+                            translation="Hola [[[IMG:1]]]",
+                        )
+                    ]
+                )
+                prompt = client.calls[-1]["messages"][0]["content"]
+                self.assertIn("[[[IMG:1]]]", prompt)
+                self.assertIn("marcadores", prompt.lower())
+                self.assertIn("exactamente", prompt.lower())
+
+
 if __name__ == "__main__":
     unittest.main()

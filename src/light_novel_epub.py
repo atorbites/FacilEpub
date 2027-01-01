@@ -1,4 +1,4 @@
-"""Integración EPUB del modo novela ligera (Hito 2).
+"""Integración EPUB del modo novela ligera (Hitos 2 y 4).
 
 Este módulo es la capa que conecta un EPUB real con el motor de funciones IA:
 
@@ -12,18 +12,27 @@ Este módulo es la capa que conecta un EPUB real con el motor de funciones IA:
   validada reutilizando las garantías de ``epub_handler`` (Ola 2).
 * ``book_stats`` alimenta el estimador de costos de ``light_novel_core``.
 
-Decisiones de conservación (Hito 2):
+Decisiones de conservación (Hitos 2 y 4):
 
-* No se toca el marcado al extraer: no se quitan furigana/``rt``, CSS ni
-  formato. Esa limpieza pertenece al Hito 4. Solo se lee el texto de las
-  etiquetas traducibles del modo clásico.
-* ``apply_translations`` sustituye el contenido de una etiqueta normal por el
-  texto traducido manteniendo la etiqueta contenedora. Si el nodo contiene
-  ``img``, ``svg``, ``math``, ``audio`` o ``video``, no se toca y se registra un
-  aviso: perder esos elementos no es aceptable y su protección con marcadores
-  llegará en el Hito 4.
-* Solo se reserializan los capítulos en los que se aplicó alguna traducción. El
-  resto conserva sus bytes originales.
+* Las lecturas furigana (``rt``/``rp``) no forman parte del texto que se envía
+  a traducir y se eliminan de la salida (excepción deliberada aprobada en el
+  Hito 4). El texto base (``rb``/ruby base) se conserva siempre.
+* Los elementos no textuales inline (``img``, ``svg``, ``math``, ``audio``,
+  ``video``) se representan en ``source_text`` con marcadores
+  ``[[[IMG:n]]]`` y se restauran exactamente en su lugar al aplicar la
+  traducción. Si la traducción no conserva los marcadores (o solo deja
+  marcadores y pierde el texto), no se aplica y se registra un aviso: nunca se
+  pierde una imagen ni texto.
+* ``apply_translations`` conserva la etiqueta contenedora y sustituye su
+  contenido por texto (escapado) e imágenes restauradas. Solo se reserializan
+  los capítulos modificados; los capítulos solo-imagen conservan sus bytes.
+* En la salida se fuerza texto horizontal: se neutralizan las declaraciones
+  ``writing-mode`` verticales en CSS/estilos de las páginas con texto y se
+  añade una anulación explícita en ``html``/``body``. Las páginas solo-imagen
+  no se tocan y el sentido de avance ``rtl`` pasa a ``ltr``.
+* Solo se reserializan los capítulos con traducciones aplicadas o cambios de
+  formato (furigana, horizontal, idioma). Las páginas solo-imagen conservan sus
+  bytes originales.
 
 Uso típico (orquestador)::
 
@@ -55,6 +64,7 @@ from urllib.parse import unquote
 
 import ebooklib
 from bs4 import BeautifulSoup
+from bs4.element import Comment, NavigableString
 from ebooklib import epub
 
 # Helpers de la Ola 2 reutilizados tal cual. ``_ensure_ncx`` ya llama a
@@ -79,6 +89,7 @@ __all__ = [
     "apply_translations",
     "book_stats",
     "extract_light_novel",
+    "translation_marker_error",
     "write_light_novel_epub",
 ]
 
@@ -110,6 +121,26 @@ _DC_NS = getattr(epub, "NAMESPACES", {}).get(
 
 _MISSING = object()
 
+# Marcador interno de una imagen/nodo no textual dentro de un segmento. El
+# número es local al nodo (1, 2, 3...) y se asigna en orden de documento.
+MARKER_RE = re.compile(r"\[\[\[IMG:(\d+)\]\]\]")
+_MARKER_FORMAT = "[[[IMG:{}]]]"
+
+# Declaración CSS de writing-mode con valor vertical. Se conserva el prefijo
+# del proveedor (-webkit-, -epub-...), los espacios y un posible !important.
+_WRITING_MODE_DECL_RE = re.compile(
+    r"((?:-webkit-|-epub-|-moz-|-ms-)?writing-mode\s*:\s*)([^;}]+)", re.IGNORECASE
+)
+_VERTICAL_WRITING_VALUE_RE = re.compile(
+    r"\b(?:vertical-rl|vertical-lr|sideways-rl|sideways-lr|tb-rl)\b",
+    re.IGNORECASE,
+)
+_HORIZONTAL_OVERRIDE = (
+    "writing-mode: horizontal-tb !important; "
+    "-webkit-writing-mode: horizontal-tb !important; "
+    "-epub-writing-mode: horizontal-tb !important"
+)
+
 
 # ---------------------------------------------------------------------------
 # Modelos de datos
@@ -125,6 +156,10 @@ class LightNovelChapter:
     item: Any
     soup: Any
     segment_ids: list[int]
+    # True si el capítulo tiene cambios de formato pendientes de serializar
+    # (furigana eliminada o texto forzado a horizontal), aunque no se haya
+    # aplicado ninguna traducción en él.
+    needs_sync: bool = False
 
 
 @dataclass
@@ -299,17 +334,141 @@ def _inside_ignored_tags(node: Any) -> bool:
     return False
 
 
+def _protected_descendants(node: Any) -> list[Any]:
+    """Elementos no textuales del nodo, en orden de documento.
+
+    Se excluye el contenido de ``rt``/``rp`` y de ``script``/``style``/``head``
+    (tampoco se protegen imágenes dentro de una lectura furigana). Un elemento
+    protegido no se recorre por dentro: el marcador representa el elemento
+    completo (por ejemplo un ``<svg>`` con sus hijos).
+    """
+    found: list[Any] = []
+    if node is None:
+        return found
+    own_name = _local_tag_name(getattr(node, "name", ""))
+    if own_name in _PROTECTED_INLINE_TAGS:
+        return [node]
+
+    def walk(parent: Any) -> None:
+        try:
+            children = list(getattr(parent, "children", []) or [])
+        except Exception:
+            return
+        for child in children:
+            name = _local_tag_name(getattr(child, "name", ""))
+            if not name:
+                continue
+            if name in ("rt", "rp") or name in _IGNORED_ANCESTOR_TAGS:
+                continue
+            if name in _PROTECTED_INLINE_TAGS:
+                found.append(child)
+                continue
+            walk(child)
+
+    walk(node)
+    return found
+
+
+def _has_text_outside_markers(text: Any) -> bool:
+    if not isinstance(text, str):
+        return False
+    return bool(MARKER_RE.sub("", text).strip())
+
+
 def _node_text(node: Any) -> str:
-    """Texto legible de un nodo sin alterar el marcado.
+    """Texto legible de un nodo sin incluir lecturas furigana.
 
     A diferencia de ``get_text(strip=True)`` (que concatena nodos hijos sin
     separador y pierde espacios en ``Hola <em>mundo</em>``), se parte del texto
     tal cual y solo se colapsan los espacios ASCII. Así no se pegan palabras ni
-    se añaden espacios donde el original no los tenía (importante en japonés),
-    y se conservan las lecturas ``rt`` para que Hito 4 las trate.
+    se añaden espacios donde el original no los tenía (importante en japonés).
+
+    Los hijos ``rt``/``rp`` se omiten (Hito 4). Cada elemento no textual se
+    sustituye por ``[[[IMG:n]]]`` en la posición exacta que ocupa, para que la
+    traducción pueda devolverlo a su sitio.
     """
-    raw = node.get_text("", strip=False)
+    parts: list[str] = []
+    protected: list[Any] = []
+
+    def walk(parent: Any) -> None:
+        try:
+            children = list(getattr(parent, "children", []) or [])
+        except Exception:
+            return
+        for child in children:
+            if isinstance(child, NavigableString):
+                if isinstance(child, Comment):
+                    continue
+                parts.append(str(child))
+                continue
+            name = _local_tag_name(getattr(child, "name", ""))
+            if not name:
+                parts.append(str(child))
+                continue
+            if name in ("rt", "rp") or name in _IGNORED_ANCESTOR_TAGS:
+                continue
+            if name in _PROTECTED_INLINE_TAGS:
+                protected.append(child)
+                parts.append(_MARKER_FORMAT.format(len(protected)))
+                continue
+            walk(child)
+
+    walk(node)
+    raw = "".join(parts)
     return re.sub(r"[ \t\r\n\f\v]+", " ", raw).strip()
+
+
+def _marker_error_for(
+    expected_tokens: list[str],
+    translation: Any,
+    *,
+    source_has_text: bool,
+) -> Optional[str]:
+    """Motivo por el que una traducción no conserva los marcadores, o None."""
+    if not isinstance(translation, str):
+        return "la traducción no es texto"
+    actual = MARKER_RE.findall(translation)
+    expected = list(expected_tokens)
+    if len(set(actual)) < len(actual):
+        return "se repite un marcador de imagen en la traducción"
+    if not expected and actual:
+        return "marcador inesperado: el segmento no contiene imágenes"
+    if len(actual) < len(expected):
+        return (
+            "faltan marcadores de imagen en la traducción "
+            f"(se esperaban {len(expected)} y llegaron {len(actual)})"
+        )
+    if len(actual) > len(expected):
+        return (
+            "sobra algún marcador de imagen en la traducción "
+            f"(se esperaban {len(expected)} y llegaron {len(actual)})"
+        )
+    if actual != expected:
+        missing = [token for token in expected if token not in actual]
+        unknown = [token for token in actual if token not in expected]
+        if unknown:
+            return (
+                "marcador de imagen desconocido: sobra "
+                f"{', '.join(unknown)} y falta {', '.join(missing) or 'ninguno'}"
+            )
+        return "la traducción no conserva el orden de los marcadores de imagen"
+    if source_has_text and not _has_text_outside_markers(translation):
+        return "la traducción queda vacía salvo por los marcadores de imagen"
+    return None
+
+
+def translation_marker_error(source_text: str, translation: Any) -> Optional[str]:
+    """Valida que ``translation`` conserve los marcadores de ``source_text``.
+
+    Devuelve un motivo legible o ``None`` si es válida. Se usa en el pipeline
+    antes de aceptar una traducción (IA o Google) y en revisiones/QA.
+    """
+    expected = MARKER_RE.findall(source_text or "")
+    return _marker_error_for(
+        expected,
+        translation,
+        source_has_text=_has_text_outside_markers(source_text or ""),
+    )
 
 
 def _has_translatable_ancestor(node: Any) -> bool:
@@ -318,15 +477,12 @@ def _has_translatable_ancestor(node: Any) -> bool:
     Un EPUB puede anidar tags traducibles (``blockquote > p``, ``li > p``).
     Extraer ambos duplicaría el texto y, al traducir el ancestro, el hijo
     quedaría desprendido y se contaría como fallo. Se traduce solo el ancestro
-    exterior, salvo que ese ancestro esté protegido por una imagen u otro
-    elemento no textual: en tal caso no se reemplazará, y el nodo interior
-    (que puede no contener imágenes) sí debe traducirse. El Hito 4 se ocupará
-    de conservar la estructura interna con marcadores.
+    exterior; sus imágenes se conservan mediante marcadores (Hito 4).
     """
     parent = getattr(node, "parent", None)
     while parent is not None:
         name = getattr(parent, "name", None)
-        if name in TEXT_TAGS and not _protected_inline_tags(parent):
+        if name in TEXT_TAGS:
             return True
         if name in (None, "[document]", "body", "html"):
             break
@@ -341,7 +497,9 @@ def _collect_text_nodes(soup: Any) -> list[tuple[Any, str]]:
         if _inside_ignored_tags(node) or _has_translatable_ancestor(node):
             continue
         text = _node_text(node)
-        if not text:
+        # Un párrafo que solo contiene imágenes no es texto traducible: su
+        # imagen permanece en el documento sin pasar por la IA.
+        if not _has_text_outside_markers(text):
             continue
         nodes.append((node, text))
     return nodes
@@ -427,25 +585,6 @@ def _translation_value(mapping: Any, key: int) -> Any:
         return None
 
 
-def _protected_inline_tags(node: Any) -> list[str]:
-    """Elementos no textuales presentes en el nodo (él mismo o descendientes)."""
-    found: list[str] = []
-    if node is None:
-        return found
-    own_name = _local_tag_name(getattr(node, "name", ""))
-    if own_name in _PROTECTED_INLINE_TAGS:
-        found.append(own_name)
-    try:
-        descendants = node.find_all(True)
-    except Exception:
-        descendants = []
-    for descendant in descendants:
-        name = _local_tag_name(getattr(descendant, "name", ""))
-        if name in _PROTECTED_INLINE_TAGS and name not in found:
-            found.append(name)
-    return found
-
-
 def _sync_chapter(chapter: LightNovelChapter) -> None:
     item = getattr(chapter, "item", None)
     soup = getattr(chapter, "soup", None)
@@ -460,22 +599,305 @@ def _sync_chapters(epub: LightNovelEpub, chapter_indices: set[int]) -> None:
             _sync_chapter(chapter)
 
 
-def _sync_translated_chapters(epub: LightNovelEpub) -> None:
-    """Sincroniza los capítulos que tienen alguna traducción marcada.
+def _preserve_document_markup(book: Any) -> None:
+    """Evita que ebooklib regenere el XHTML y pierda ``head``/``link``/clases.
 
-    Solo esos capítulos se reserializan; los no traducidos conservan sus bytes
-    originales (incluidos furigana/``rt``, CSS y formato).
+    ``EpubHtml.get_content()`` de ebooklib reconstruye el documento desde su
+    plantilla y solo conserva los hijos de ``body``: descarta ``<head>``,
+    hojas de estilo enlazadas, ``<style>``, ``class`` del ``<html>``, etc. Eso
+    rompería el CSS/la escritura horizontal y las ilustraciones del Hito 4.
+
+    Para los documentos leídos de un EPUB (que ya traen su XHTML completo) se
+    sustituye ``get_content`` en la instancia por la devolución directa de
+    ``item.content``. ``EpubNav`` se omite porque ebooklib lo regenera a partir
+    del TOC con los títulos nuevos. Si el contenido no parece un documento
+    completo (libro montado a mano), se deja el comportamiento original.
+    """
+    for item in getattr(book, "items", None) or []:
+        if not isinstance(item, epub.EpubHtml):
+            continue
+        if isinstance(item, epub.EpubNav) or _is_nav_item(item):
+            continue
+        raw = getattr(item, "content", None)
+        if raw is None:
+            continue
+        sample = raw if isinstance(raw, (bytes, bytearray)) else str(raw).encode("utf-8", "ignore")
+        lowered = bytes(sample[:600]).lower()
+        if b"<html" not in lowered and b"<?xml" not in lowered:
+            continue
+
+        def _get_content(default=None, _item=item):
+            content = getattr(_item, "content", None)
+            if content is None:
+                return default if default is not None else b""
+            if isinstance(content, str):
+                return content.encode("utf-8")
+            return content
+
+        item.get_content = _get_content
+
+
+def _sync_translated_chapters(epub: LightNovelEpub) -> None:
+    """Sincroniza los capítulos modificados en memoria.
+
+    Son los que tienen alguna traducción marcada o cambios de formato
+    pendientes (furigana eliminada, texto forzado a horizontal). El resto,
+    incluidas las páginas solo-imagen, conserva sus bytes originales.
     """
     segments = {
         segment.id: segment for segment in getattr(epub, "segments", None) or []
     }
     for chapter in getattr(epub, "chapters", None) or []:
         segment_ids = list(getattr(chapter, "segment_ids", None) or [])
-        if any(
+        has_translation = any(
             getattr(segments.get(segment_id), "translation", None) is not None
             for segment_id in segment_ids
-        ):
+        )
+        if has_translation or getattr(chapter, "needs_sync", False):
             _sync_chapter(chapter)
+
+
+def _strip_furigana(soup: Any) -> bool:
+    """Elimina lecturas ``rt``/``rp`` y desenvuelve ``ruby``/``rb``.
+
+    Devuelve True si cambió algo. El texto base de ``ruby`` se conserva; solo
+    desaparecen las lecturas (excepción deliberada del Hito 4).
+    """
+    if soup is None:
+        return False
+    changed = False
+    try:
+        readings = soup.find_all(["rt", "rp"])
+    except Exception:
+        return False
+    for tag in readings:
+        if getattr(tag, "parent", None) is not None:
+            tag.decompose()
+            changed = True
+    try:
+        wrappers = soup.find_all(["ruby", "rb"])
+    except Exception:
+        wrappers = []
+    for tag in wrappers:
+        if getattr(tag, "parent", None) is not None:
+            tag.unwrap()
+            changed = True
+    return changed
+
+
+def _horizontalize_css_text(text: str) -> str:
+    """Sustituye valores verticales de ``writing-mode`` por ``horizontal-tb``.
+
+    Conserva selector, prefijo del proveedor, espaciado y ``!important``. No
+    altera ninguna otra propiedad CSS.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+
+    def replace(match: re.Match) -> str:
+        value = match.group(2)
+        if not _VERTICAL_WRITING_VALUE_RE.search(value):
+            return match.group(0)
+        important = " !important" if re.search(r"!\s*important", value, re.I) else ""
+        return match.group(1) + "horizontal-tb" + important
+
+    return _WRITING_MODE_DECL_RE.sub(replace, text)
+
+
+def _text_has_vertical_writing(text: str) -> bool:
+    if not isinstance(text, str) or "writing-mode" not in text.lower():
+        return False
+    for match in _WRITING_MODE_DECL_RE.finditer(text):
+        if _VERTICAL_WRITING_VALUE_RE.search(match.group(2)):
+            return True
+    return False
+
+
+def _chapter_style_texts(chapter: LightNovelChapter) -> list[str]:
+    soup = getattr(chapter, "soup", None)
+    if soup is None:
+        return []
+    texts: list[str] = []
+    for tag in soup.find_all(True):
+        style = tag.get("style")
+        if style:
+            texts.append(str(style))
+    for tag in soup.find_all("style"):
+        try:
+            texts.append(tag.get_text() or "")
+        except Exception:
+            continue
+    return texts
+
+
+def _chapter_has_text(chapter: LightNovelChapter) -> bool:
+    if getattr(chapter, "segment_ids", None):
+        return True
+    soup = getattr(chapter, "soup", None)
+    if soup is None:
+        return False
+    root = soup.body or soup
+    return _has_text_outside_markers(_node_text(root))
+
+
+def _force_horizontal_chapter(chapter: LightNovelChapter) -> bool:
+    """Fuerza texto horizontal en un capítulo con texto (sin tocar solo-imagen).
+
+    - Reescribe ``writing-mode`` verticales en atributos ``style`` y ``<style>``.
+    - Añade una anulación ``!important`` en ``html`` y ``body`` para ganar a
+      cualquier hoja de estilos externa.
+    """
+    if not _chapter_has_text(chapter):
+        return False
+    soup = getattr(chapter, "soup", None)
+    if soup is None:
+        return False
+    changed = False
+    try:
+        tags = list(soup.find_all(True))
+    except Exception:
+        tags = []
+    for tag in tags:
+        style = tag.get("style")
+        if not style:
+            continue
+        new_style = _horizontalize_css_text(str(style))
+        if new_style != style:
+            tag["style"] = new_style
+            changed = True
+    for tag in soup.find_all("style"):
+        try:
+            original = tag.get_text() or ""
+        except Exception:
+            continue
+        new_text = _horizontalize_css_text(original)
+        if new_text != original:
+            tag.string = new_text
+            changed = True
+    for tag in (soup.find("html"), soup.find("body")):
+        if tag is None:
+            continue
+        current = str(tag.get("style") or "")
+        if "epub-writing-mode: horizontal-tb !important" in current.lower():
+            continue
+        joined = (
+            current.rstrip("; ").rstrip() + "; " + _HORIZONTAL_OVERRIDE
+            if current.strip()
+            else _HORIZONTAL_OVERRIDE
+        )
+        tag["style"] = joined
+        changed = True
+    return changed
+
+
+def _update_chapter_language(chapter: LightNovelChapter, language: str) -> bool:
+    """Actualiza ``lang``/``xml:lang`` de un capítulo con texto."""
+    if not language or not _chapter_has_text(chapter):
+        return False
+    soup = getattr(chapter, "soup", None)
+    if soup is None:
+        return False
+    html_tag = soup.find("html")
+    if html_tag is None:
+        return False
+    changed = False
+    current_lang = html_tag.get("lang")
+    current_xml = html_tag.get("xml:lang")
+    if str(current_lang or "") != language:
+        html_tag["lang"] = language
+        changed = True
+    if str(current_xml or "") != language:
+        html_tag["xml:lang"] = language
+        changed = True
+    return changed
+
+
+def _prepare_output_layout(epub: LightNovelEpub) -> dict[str, Any]:
+    """Aplica furigana fuera y texto horizontal antes de escribir (Hito 4).
+
+    El CSS vertical se neutraliza en las hojas de estilo y en los estilos de
+    las páginas con texto. Las páginas solo-imagen no se modifican ni se
+    reserializan. El sentido de avance ``rtl`` de un libro vertical pasa a
+    ``ltr`` (la salida está en español y se lee de izquierda a derecha).
+    """
+    book = getattr(epub, "book", None)
+    chapters = list(getattr(epub, "chapters", None) or [])
+    info: dict[str, Any] = {
+        "vertical_detected": False,
+        "css_updated": 0,
+        "direction_changed": False,
+    }
+    if book is None:
+        return info
+
+    vertical = False
+    # 1) Detectar escritura vertical en hojas de estilo y en estilos inline.
+    css_items: list[Any] = []
+    try:
+        css_items = list(book.get_items_of_type(ebooklib.ITEM_STYLE) or [])
+    except Exception:
+        css_items = []
+    css_texts: dict[Any, str] = {}
+    for item in css_items:
+        try:
+            raw = item.get_content()
+            if isinstance(raw, (bytes, bytearray)):
+                text = raw.decode("utf-8", errors="ignore")
+            else:
+                text = raw if isinstance(raw, str) else ""
+        except Exception:
+            continue
+        css_texts[item] = text
+        if _text_has_vertical_writing(text):
+            vertical = True
+    for chapter in chapters:
+        if not _chapter_has_text(chapter):
+            continue
+        if any(_text_has_vertical_writing(text) for text in _chapter_style_texts(chapter)):
+            vertical = True
+            break
+    info["vertical_detected"] = vertical
+
+    # 2) Neutralizar el CSS vertical en las hojas de estilo.
+    if vertical:
+        for item, text in css_texts.items():
+            new_text = _horizontalize_css_text(text)
+            if new_text == text:
+                continue
+            try:
+                item.set_content(new_text.encode("utf-8"))
+                info["css_updated"] += 1
+            except Exception as exc:
+                _add_warning(
+                    getattr(epub, "warnings", []),
+                    f"No se pudo actualizar el CSS {getattr(item, 'file_name', '')!r} "
+                    f"a escritura horizontal: {exc}",
+                )
+
+    # 3) Furigana fuera y texto horizontal en cada capítulo con texto.
+    output_language = str(getattr(book, "language", "") or "").strip()
+    for chapter in chapters:
+        if not _chapter_has_text(chapter):
+            continue
+        changed = _strip_furigana(getattr(chapter, "soup", None))
+        if vertical:
+            changed = _force_horizontal_chapter(chapter) or changed
+        if output_language:
+            changed = _update_chapter_language(chapter, output_language) or changed
+        if changed:
+            chapter.needs_sync = True
+
+    # 4) Un libro vertical japonés se lee de derecha a izquierda; la salida en
+    # español debe avanzar de izquierda a derecha. El contenido solo-imagen no
+    # se toca: solo cambia la dirección de paso de página del OPF.
+    direction = str(getattr(book, "direction", "") or "").strip().lower()
+    if vertical and direction == "rtl":
+        try:
+            book.direction = "ltr"
+            info["direction_changed"] = True
+        except Exception:
+            pass
+    return info
 
 
 def _set_dc_metadata(book: Any, name: str, value: str) -> None:
@@ -530,9 +952,13 @@ def extract_light_novel(
       contenido.
     - Los ids de ``Segment`` son secuenciales 0..n-1; cada capítulo guarda sus
       ``segment_ids``.
-    - El texto de cada segmento se toma del nodo y solo se colapsan espacios
-      ASCII (no se pegan palabras alrededor de etiquetas inline). No se modifica
-      el marcado ni se quitan furigana/``rt``.
+    - El texto de cada segmento se toma del nodo sin lecturas ``rt``/``rp`` y
+      solo se colapsan espacios ASCII (no se pegan palabras alrededor de
+      etiquetas inline). Las imágenes u otros elementos no textuales se
+      representan con marcadores ``[[[IMG:n]]]`` en su posición. El marcado no
+      se modifica al extraer (la limpieza ocurre al aplicar/escribir).
+    - Los nodos que solo contienen imágenes no generan segmento: su imagen
+      permanece en el documento sin pasar por la IA.
     """
     _log(logger, f"Leyendo EPUB: {file_path}")
     book = epub.read_epub(str(file_path))
@@ -559,7 +985,12 @@ def extract_light_novel(
         soup = None
         nodes: list[tuple[Any, str]] = []
         try:
-            raw = item.get_content()
+            # Leer el XHTML almacenado por ebooklib, no get_content(): en un
+            # EpubHtml leído, get_content() regenera el documento desde su
+            # plantilla y descarta head/link/class (CSS y escritura vertical).
+            raw = getattr(item, "content", None)
+            if raw is None:
+                raw = item.get_content()
             if isinstance(raw, (bytes, bytearray)):
                 raw = raw.decode("utf-8", errors="ignore")
             elif raw is None:
@@ -680,13 +1111,17 @@ def apply_translations(
     """Aplica traducciones a los nodos extraídos y devuelve los ids aplicados.
 
     - Si falta una traducción para un segmento, su nodo no se toca.
-    - Si el nodo contiene ``img``, ``svg``, ``math``, ``audio`` o ``video``, no
-      se reemplaza ni se borra nada: el segmento queda sin traducir y se añade
-      un aviso a ``epub.warnings``.
-    - En nodos normales se conserva la etiqueta contenedora y se sustituye su
-      contenido (hijos incluidos) por el texto traducido. El capítulo afectado
-      se serializa de nuevo en su ``item`` para que la escritura posterior lo
-      refleje, sin tocar los capítulos no traducidos.
+    - Si el nodo contiene ``img``, ``svg``, ``math``, ``audio`` o ``video``,
+      sus posiciones se representan con marcadores ``[[[IMG:n]]]``. La
+      traducción debe conservarlos exactamente (mismos marcadores, una vez
+      cada uno, en el mismo orden) y no puede quedarse solo con marcadores.
+      Si no los conserva, el nodo no se toca y se añade un aviso: nunca se
+      pierde una imagen ni texto.
+    - Se conserva la etiqueta contenedora y se sustituye su contenido por
+      texto escapado y los elementos no textuales originales restaurados en su
+      posición. Las lecturas furigana del capítulo se eliminan.
+    - El capítulo afectado se serializa de nuevo en su ``item`` para que la
+      escritura posterior lo refleje, sin tocar los capítulos no traducidos.
 
     Los ids se devuelven en el orden de ``epub.segments``.
     """
@@ -721,12 +1156,24 @@ def apply_translations(
             )
             continue
 
-        protected = _protected_inline_tags(node)
-        if protected:
+        # Los marcadores se validan contra los elementos no textuales reales
+        # del nodo (en extracciones normales coinciden con segment.source_text).
+        protected_elements = _protected_descendants(node)
+        expected_tokens = [
+            str(index) for index in range(1, len(protected_elements) + 1)
+        ]
+        source_text = _node_text(node)
+        marker_error = _marker_error_for(
+            expected_tokens,
+            translated,
+            source_has_text=_has_text_outside_markers(source_text),
+        )
+        if marker_error:
             _add_warning(
                 warnings_list,
-                f"Segmento {segment.id}: no se aplicó la traducción para conservar "
-                f"elementos no textuales ({', '.join(protected)}).",
+                f"Segmento {segment.id}: no se aplicó la traducción porque no "
+                "conserva los marcadores de imagen originales "
+                f"({marker_error}).",
             )
             continue
 
@@ -742,8 +1189,16 @@ def apply_translations(
             continue
 
         try:
+            # Conservar referencias a los elementos antes de vaciar el nodo;
+            # clear() los extrae (no los destruye) y luego se reinsertan.
+            parts = MARKER_RE.split(translated)
             node.clear()
-            node.append(translated)
+            for position, part in enumerate(parts):
+                if position % 2 == 0:
+                    if part:
+                        node.append(part)
+                else:
+                    node.append(protected_elements[int(part) - 1])
         except Exception as exc:
             _add_warning(
                 warnings_list,
@@ -758,6 +1213,17 @@ def apply_translations(
             touched_chapters.add(chapter_index)
 
     if touched_chapters:
+        chapters_by_index = {
+            getattr(chapter, "index", None): chapter
+            for chapter in getattr(epub, "chapters", None) or []
+        }
+        for chapter_index in touched_chapters:
+            chapter = chapters_by_index.get(chapter_index)
+            if chapter is None:
+                continue
+            stripped = _strip_furigana(getattr(chapter, "soup", None))
+            if stripped:
+                chapter.needs_sync = True
         _sync_chapters(epub, touched_chapters)
     return applied
 
@@ -857,8 +1323,10 @@ def write_light_novel_epub(
     fallan, se propaga ``IOError``/``ValueError``, el temporal se elimina y el
     destino existente (y el EPUB original) quedan intactos.
 
-    Antes de escribir se sincronizan los capítulos con traducciones aplicadas;
-    no se escribe ningún EPUB parcial. Devuelve ``None``.
+    Antes de escribir se eliminan las lecturas furigana, se fuerza texto
+    horizontal en las páginas con texto (sin tocar las páginas solo-imagen) y
+    se sincronizan los capítulos modificados. No se escribe ningún EPUB
+    parcial. Devuelve ``None``.
     """
     book = getattr(epub, "book", None)
     if book is None:
@@ -866,8 +1334,22 @@ def write_light_novel_epub(
 
     _log(logger, f"Preparando EPUB de salida: {output_path}")
 
-    # Sincroniza solo lo traducido (los capítulos intactos conservan sus bytes).
+    # Hito 4: furigana fuera, texto horizontal y CSS conservado. Solo se
+    # modifican páginas con texto; las páginas solo-imagen quedan intactas.
+    layout_info = _prepare_output_layout(epub)
+    if layout_info.get("vertical_detected"):
+        _log(
+            logger,
+            "Escritura vertical detectada: texto forzado a horizontal "
+            f"(CSS actualizado: {layout_info.get('css_updated', 0)}; "
+            f"dirección rtl→ltr: {'sí' if layout_info.get('direction_changed') else 'no'}).",
+        )
+
+    # Sincroniza solo lo modificado (los capítulos intactos conservan sus bytes).
     _sync_translated_chapters(epub)
+    # Conserva el XHTML completo (head, CSS enlazado, clases) de todos los
+    # documentos; evita que ebooklib lo regenere desde su plantilla.
+    _preserve_document_markup(book)
 
     # Asegura uids en el TOC y un NCX real que ebooklib regenere con los títulos
     # actuales. _ensure_ncx también llama a _ensure_toc_uids; la llamada previa

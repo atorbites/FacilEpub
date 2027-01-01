@@ -6,6 +6,7 @@ cancelación y ausencia de proveedor.
 """
 
 import base64
+import json
 import tempfile
 import threading
 import unittest
@@ -158,6 +159,22 @@ def fake_google_factory(calls=None):
             stats.failed = 0
             stats.cancelled = False
         return [f"Traducción {i + 1}" for i in range(len(texts))]
+
+    return fake_google
+
+
+def marker_preserving_google_factory(calls=None):
+    """Doble de Google que conserva los marcadores de imagen al traducir."""
+
+    def fake_google(texts, *args, **kwargs):
+        if calls is not None:
+            calls.append(list(texts))
+        stats = kwargs.get("stats")
+        if stats is not None:
+            stats.total = len(texts)
+            stats.failed = 0
+            stats.cancelled = False
+        return [f"Traducción {text}" for text in texts]
 
     return fake_google
 
@@ -421,7 +438,7 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(any("respaldo" in line.lower() for line in logs))
         self.assertTrue(google_calls)
 
-    def test_image_node_is_preserved_and_reported_partial(self):
+    def test_image_node_without_marker_is_rejected_and_preserved(self):
         image_input = self.tmp_path / "con_imagen.epub"
         image_output = self.tmp_path / "con_imagen_es.epub"
         _make_epub_with_inline_image(image_input)
@@ -442,8 +459,211 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(outcome.failed, 1)
         self.assertTrue(image_output.is_file())
         self.assertTrue(
-            any("elementos no textuales" in warning for warning in outcome.warnings)
+            any(
+                "marcador" in warning.lower() and "imagen" in warning.lower()
+                for warning in outcome.warnings
+            ),
+            outcome.warnings,
         )
+        with zipfile.ZipFile(image_output) as zf:
+            self.assertTrue(
+                any(name.endswith("images/gaiji.png") for name in zf.namelist())
+            )
+
+    def test_google_translation_with_markers_restores_image(self):
+        image_input = self.tmp_path / "con_imagen_marcadores.epub"
+        image_output = self.tmp_path / "con_imagen_marcadores_es.epub"
+        _make_epub_with_inline_image(image_input)
+        config = resolve_preset("google_100", [])
+
+        with mock.patch.object(
+            pipeline,
+            "translate_text_to_spanish",
+            side_effect=marker_preserving_google_factory(),
+        ):
+            outcome = pipeline.run_light_novel_translation(
+                str(image_input),
+                str(image_output),
+                config,
+                provider_credentials={},
+                max_budget_usd=1.0,
+                source_language="Japanese",
+                logger=lambda message: None,
+            )
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
+        self.assertEqual(outcome.failed, 0)
+        self.assertEqual(outcome.applied, outcome.total)
+        from src.light_novel_epub import extract_light_novel
+
+        output_book = extract_light_novel(str(image_output))
+        image_segments = [
+            segment
+            for segment in output_book.segments
+            if "[[[IMG:" in segment.source_text
+        ]
+        self.assertEqual(len(image_segments), 1)
+        self.assertIn("Traducción", image_segments[0].source_text)
+        with zipfile.ZipFile(image_output) as zf:
+            name = next(
+                name for name in zf.namelist() if name.endswith("chap_01.xhtml")
+            )
+            content = zf.read(name).decode("utf-8")
+        self.assertIn("<img", content)
+        self.assertNotIn("[[[IMG:", content)
+
+    def test_ai_marker_mismatch_is_retried_and_then_restores_image(self):
+        image_input = self.tmp_path / "con_imagen_reintento.epub"
+        image_output = self.tmp_path / "con_imagen_reintento_es.epub"
+        _make_epub_with_inline_image(image_input)
+        config = resolve_preset(
+            "ai_balanced", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        class MarkerRetryEngine(FakeEngine):
+            def __init__(self, model_id):
+                super().__init__(model_id)
+                self.translate_calls = []
+
+            def translate(self, segments, *, analysis=None, context="", max_tokens=4096):
+                self.translate_calls.append([segment.id for segment in segments])
+                data = {}
+                for segment in segments:
+                    if "[[[IMG:" in segment.source_text:
+                        if len(self.translate_calls) == 1:
+                            data[segment.id] = "Traducción sin marcador."
+                        else:
+                            data[segment.id] = "Imagen: " + segment.source_text
+                    else:
+                        data[segment.id] = "Traducción " + segment.source_text
+                return self._result(data, "translation")
+
+        holder = {}
+
+        def factory(client, model_id, source_language):
+            engine = MarkerRetryEngine(model_id)
+            holder["engine"] = engine
+            return engine
+
+        with mock.patch.object(
+            pipeline, "translate_text_to_spanish", side_effect=fake_google_factory()
+        ):
+            outcome = pipeline.run_light_novel_translation(
+                str(image_input),
+                str(image_output),
+                config,
+                provider_credentials={"deepseek": "sk-prueba-NO-REAL-1234"},
+                max_budget_usd=1.0,
+                source_language="Japanese",
+                logger=lambda message: None,
+                ai_engine_factory=factory,
+            )
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
+        self.assertEqual(outcome.failed, 0)
+        self.assertEqual(len(holder["engine"].translate_calls), 2)
+        self.assertEqual(len(holder["engine"].translate_calls[0]), 5)
+        self.assertEqual(len(holder["engine"].translate_calls[1]), 1)
+        from src.light_novel_epub import extract_light_novel
+
+        output_book = extract_light_novel(str(image_output))
+        marker_segments = [
+            segment
+            for segment in output_book.segments
+            if "[[[IMG:" in segment.source_text
+        ]
+        self.assertEqual(len(marker_segments), 1)
+        self.assertIn("Imagen:", marker_segments[0].source_text)
+        with zipfile.ZipFile(image_output) as zf:
+            name = next(
+                name for name in zf.namelist() if name.endswith("chap_01.xhtml")
+            )
+            content = zf.read(name).decode("utf-8")
+        self.assertIn("<img", content)
+        self.assertNotIn("[[[IMG:", content)
+
+    def test_review_and_qa_that_drop_markers_are_ignored(self):
+        image_input = self.tmp_path / "con_imagen_revision.epub"
+        image_output = self.tmp_path / "con_imagen_revision_es.epub"
+        _make_epub_with_inline_image(image_input)
+        config = resolve_preset(
+            "ai_quality", ["deepseek"], preferred_provider="deepseek"
+        )
+
+        class MarkerReviewEngine(FakeEngine):
+            def __init__(self, model_id):
+                super().__init__(model_id)
+                self.translate_calls = 0
+
+            def translate(self, segments, *, analysis=None, context="", max_tokens=4096):
+                self.translate_calls += 1
+                data = {}
+                for segment in segments:
+                    if "[[[IMG:" in segment.source_text:
+                        data[segment.id] = "Traducción " + segment.source_text
+                    else:
+                        data[segment.id] = "Traducción " + segment.source_text
+                return self._result(data, "translation")
+
+            def _image_segment(self, segments):
+                return next(
+                    (
+                        segment
+                        for segment in segments
+                        if "[[[IMG:" in segment.source_text
+                    ),
+                    None,
+                )
+
+            def review_names(self, segments, *, analysis=None, max_tokens=4096):
+                image = self._image_segment(segments)
+                return self._result(
+                    {image.id: "Nombre corregido sin marcador."} if image else {},
+                    "name_review",
+                )
+
+            def review_qa(self, segments, *, analysis=None, max_tokens=4096):
+                image = self._image_segment(segments)
+                return self._result(
+                    {image.id: "QA corregido sin marcador."} if image else {},
+                    "qa",
+                )
+
+        holder = {}
+
+        def factory(client, model_id, source_language):
+            engine = MarkerReviewEngine(model_id)
+            holder["engine"] = engine
+            return engine
+
+        with mock.patch.object(
+            pipeline, "translate_text_to_spanish", side_effect=fake_google_factory()
+        ):
+            outcome = pipeline.run_light_novel_translation(
+                str(image_input),
+                str(image_output),
+                config,
+                provider_credentials={"deepseek": "sk-prueba-NO-REAL-1234"},
+                max_budget_usd=1.0,
+                source_language="Japanese",
+                logger=lambda message: None,
+                ai_engine_factory=factory,
+            )
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
+        self.assertEqual(outcome.failed, 0)
+        warnings = "\n".join(outcome.warnings)
+        self.assertIn("Se ignoró una corrección de revisión de nombres", warnings)
+        self.assertIn("Se ignoró una corrección de QA", warnings)
+        self.assertIn("marcadores de imagen", warnings)
+        from src.light_novel_epub import extract_light_novel
+
+        output_book = extract_light_novel(str(image_output))
+        marker_segments = [
+            segment
+            for segment in output_book.segments
+            if "[[[IMG:" in segment.source_text
+        ]
+        self.assertEqual(len(marker_segments), 1)
+        self.assertIn("Traducción ", marker_segments[0].source_text)
+        self.assertNotIn("sin marcador", marker_segments[0].source_text)
 
     def test_ai_no_translate_cannot_skip_translatable_segments(self):
         config = resolve_preset(
@@ -631,13 +851,15 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(outcome.report.output_tokens, len(engine._all_usages) * 50)
         self.assertIn("classification", outcome.report.by_function_usd)
 
-    def test_protected_ancestor_inner_paragraph_translated_and_image_preserved(self):
+    def test_protected_ancestor_markers_are_translated_and_images_preserved(self):
         protected_input = self.tmp_path / "protegido.epub"
         protected_output = self.tmp_path / "protegido_es.epub"
         _make_epub_with_protected_ancestor(protected_input)
         config = resolve_preset("google_100", [])
         with mock.patch.object(
-            pipeline, "translate_text_to_spanish", side_effect=fake_google_factory()
+            pipeline,
+            "translate_text_to_spanish",
+            side_effect=marker_preserving_google_factory(),
         ):
             outcome = pipeline.run_light_novel_translation(
                 str(protected_input),
@@ -648,9 +870,11 @@ class PipelineTests(unittest.TestCase):
                 source_language="Japanese",
                 logger=lambda message: None,
             )
-        self.assertEqual(outcome.status, STATUS_PARTIAL, outcome.error)
+        self.assertEqual(outcome.status, STATUS_DONE, outcome.error)
         self.assertTrue(protected_output.is_file())
-        self.assertEqual(outcome.failed, 2)  # blockquote y li protegidos
+        # blockquote y li contienen imágenes que se conservan con marcadores.
+        self.assertEqual(outcome.failed, 0)
+        self.assertEqual(outcome.total, 4)
         with zipfile.ZipFile(protected_output) as zf:
             self.assertTrue(
                 any(name.endswith("images/gaiji.png") for name in zf.namelist())
@@ -659,8 +883,12 @@ class PipelineTests(unittest.TestCase):
 
         output_book = extract_light_novel(str(protected_output))
         texts = [segment.source_text for segment in output_book.segments]
-        # Los <p> interiores se tradujeron aunque su ancestro tenga una imagen.
+        # El blockquote y el li se tradujeron conservando sus imágenes.
         self.assertTrue(any("Traducción" in text for text in texts))
+        image_segments = [
+            text for text in texts if "[[[IMG:" in text
+        ]
+        self.assertEqual(len(image_segments), 2)
 
     def test_failed_ai_parse_usage_is_accounted(self):
         config = resolve_preset(
@@ -995,6 +1223,84 @@ class PipelineTests(unittest.TestCase):
         # El checkpoint de la configuración anterior no se mezcla ni se borra.
         self.assertTrue(old_checkpoints[0].exists())
         self.assertEqual(len(list(checkpoint_dir.glob("*.json"))), 1)
+
+    def test_checkpoint_translation_without_markers_is_discarded_and_retried(self):
+        image_input = self.tmp_path / "cp_imagen.epub"
+        image_output = self.tmp_path / "cp_imagen_es.epub"
+        _make_epub_with_inline_image(image_input)
+        config = resolve_preset("google_100", [])
+        checkpoint_dir = self.tmp_path / "checkpoints_hito4"
+
+        with mock.patch.object(
+            pipeline, "write_light_novel_epub", side_effect=IOError("disco lleno")
+        ), mock.patch.object(
+            pipeline,
+            "translate_text_to_spanish",
+            side_effect=marker_preserving_google_factory(),
+        ):
+            first = pipeline.run_light_novel_translation(
+                str(image_input),
+                str(image_output),
+                config,
+                provider_credentials={},
+                max_budget_usd=1.0,
+                source_language="Japanese",
+                logger=lambda message: None,
+                checkpoint_dir=str(checkpoint_dir),
+            )
+        self.assertEqual(first.status, STATUS_FAILED)
+        checkpoints = list(checkpoint_dir.glob("*.json"))
+        self.assertEqual(len(checkpoints), 1)
+        checkpoint = checkpoints[0]
+        payload = json.loads(checkpoint.read_text(encoding="utf-8"))
+        image_entries = [
+            entry
+            for entry in payload["segments"]
+            if "[[[IMG:" in (entry.get("translation") or "")
+        ]
+        self.assertEqual(len(image_entries), 1)
+        # Simula un checkpoint del Hito 2: la traducción de gaiji no tiene el
+        # marcador de la imagen.
+        image_entries[0]["translation"] = "Traducción antigua sin marcador."
+        checkpoint.write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+
+        logs = []
+        with mock.patch.object(
+            pipeline,
+            "translate_text_to_spanish",
+            side_effect=marker_preserving_google_factory(),
+        ):
+            second = pipeline.run_light_novel_translation(
+                str(image_input),
+                str(image_output),
+                config,
+                provider_credentials={},
+                max_budget_usd=1.0,
+                source_language="Japanese",
+                logger=logs.append,
+                retry_failed_only=True,
+                resume_checkpoint_path=str(checkpoint),
+            )
+        self.assertEqual(second.status, STATUS_DONE, second.error)
+        self.assertEqual(second.failed, 0)
+        self.assertTrue(image_output.is_file())
+        joined = "\n".join(logs)
+        self.assertIn("no conservaban los marcadores de imagen", joined)
+        self.assertIn("Reintento de fallidos", joined)
+        self.assertEqual(list(checkpoint_dir.glob("*.json")), [])
+        from src.light_novel_epub import extract_light_novel
+
+        output_book = extract_light_novel(str(image_output))
+        marker_segments = [
+            segment
+            for segment in output_book.segments
+            if "[[[IMG:" in segment.source_text
+        ]
+        self.assertEqual(len(marker_segments), 1)
+        self.assertIn("Traducción", marker_segments[0].source_text)
+        self.assertNotIn("sin marcador", marker_segments[0].source_text)
 
     def test_checkpoint_resumes_after_write_failure_without_new_ai_calls(self):
         config = resolve_preset(

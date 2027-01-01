@@ -43,6 +43,7 @@ from .light_novel_epub import (
     apply_translations,
     book_stats as epub_book_stats,
     extract_light_novel,
+    translation_marker_error,
     write_light_novel_epub,
 )
 from .light_novel_models import (
@@ -101,6 +102,7 @@ ERROR_TYPE_LABELS: Dict[str, str] = {
     "empty_translation": "traducción vacía",
     "duplicate_id": "id duplicado",
     "invalid_json": "JSON inválido",
+    "marker_mismatch": "la traducción no conserva los marcadores de imagen",
     "provider_json_400": "el proveedor abortó la generación del JSON (HTTP 400)",
     "provider_http": "error HTTP del proveedor",
     "auth": "autenticación o autorización rechazada",
@@ -385,6 +387,7 @@ def _describe_partial_issues(
     invalid_types: List[int] = []
     empty: List[int] = []
     duplicates: List[int] = []
+    marker_problems: List[str] = []
     for item in issues or []:
         if not isinstance(item, Mapping):
             continue
@@ -413,6 +416,13 @@ def _describe_partial_issues(
                 duplicates.append(int(item.get("id")))
             except (TypeError, ValueError):
                 pass
+        elif kind == "marker_mismatch":
+            try:
+                segment_id = int(item.get("id"))
+            except (TypeError, ValueError):
+                segment_id = -1
+            detail = str(item.get("detail") or "marcadores de imagen alterados")
+            marker_problems.append(f"id {segment_id}: {detail}")
     parts: List[str] = []
     if missing_ids:
         parts.append(f"faltan {len(missing_ids)} id(s): {_format_id_list(missing_ids)}")
@@ -432,9 +442,18 @@ def _describe_partial_issues(
         parts.append(f"traducción(es) vacía(s) en id(s): {_format_id_list(empty)}")
     if duplicates:
         parts.append(f"id(s) duplicado(s): {_format_id_list(duplicates)}")
+    if marker_problems:
+        parts.append(
+            "marcadores de imagen no conservados ("
+            + "; ".join(marker_problems[:5])
+            + (f"; y {len(marker_problems) - 5} más" if len(marker_problems) > 5 else "")
+            + ")"
+        )
     if not parts:
         parts.append("la respuesta no trajo traducciones válidas")
-    if unknown:
+    if marker_problems:
+        error_type = "marker_mismatch"
+    elif unknown:
         error_type = "unknown_ids"
     elif invalid_types:
         error_type = "invalid_type"
@@ -1227,6 +1246,7 @@ class _Runner:
 
         # Aplicación atómica en memoria tras validar todo.
         self._phase_done = phases
+        marker_rejected: List[int] = []
         if phases["analysis"] and analysis is not None:
             self.analysis = analysis
         if phases["classification"]:
@@ -1234,9 +1254,24 @@ class _Runner:
                 segment = by_id[segment_id]
                 if entry["category"] is not None:
                     segment.category = entry["category"]
-                segment.translation = entry["translation"]
-                segment.method = entry["method"]
-                segment.error = entry["error"]
+                translation = entry["translation"]
+                method = entry["method"]
+                error = entry["error"]
+                if translation is not None:
+                    marker_error = translation_marker_error(
+                        segment.source_text, translation
+                    )
+                    if marker_error:
+                        # Checkpoint anterior al Hito 4: la traducción se hizo
+                        # sin marcadores de gaiji. No es segura; se descarta
+                        # para volver a pedirla con el texto nuevo.
+                        marker_rejected.append(segment_id)
+                        translation = None
+                        method = None
+                        error = None
+                segment.translation = translation
+                segment.method = method
+                segment.error = error
         self.chapter_summaries = summaries
         self.findings = findings
         self.warnings = list(raw_warnings)
@@ -1245,6 +1280,13 @@ class _Runner:
             self._metadata_title = metadata_title
             self._metadata_toc = metadata_toc
         self._prior_checkpoint_report = prior_report
+        if marker_rejected:
+            self._phase_done["translation"] = False
+            self._warn(
+                f"Checkpoint: {len(marker_rejected)} traducción(es) se "
+                "descartaron porque no conservaban los marcadores de imagen; "
+                "se solicitarán de nuevo."
+            )
 
         raw_failures = data.get("failures")
         failures: List[Dict[str, Any]] = []
@@ -1687,17 +1729,39 @@ class _Runner:
             raise _Cancelled()
         applied = 0
         failed = 0
+        marker_problem_ids: List[int] = []
         for segment, source, result in zip(segments, texts, translated):
             value = (result or "").strip()
-            if value and value != source.strip():
+            marker_error = (
+                translation_marker_error(segment.source_text, value)
+                if value
+                else None
+            )
+            if value and value != source.strip() and not marker_error:
                 segment.translation = value
                 segment.method = method
                 segment.error = None
                 applied += 1
             else:
                 segment.translation = None
-                segment.error = "Google no devolvió una traducción distinta del original."
+                if marker_error:
+                    segment.error = (
+                        "Google no conservó los marcadores de imagen "
+                        f"({marker_error})."
+                    )
+                    marker_problem_ids.append(segment.id)
+                else:
+                    segment.error = (
+                        "Google no devolvió una traducción distinta del original."
+                    )
                 failed += 1
+        if marker_problem_ids:
+            self._warn(
+                "Google no conservó los marcadores de imagen en "
+                f"{len(marker_problem_ids)} segmento(s) "
+                f"({_format_id_list(marker_problem_ids)}); se dejaron sin "
+                "traducir para no perder imágenes."
+            )
         if stats.error:
             self._log(f"Google reportó un error durante {purpose_label}: {stats.error}")
         return applied, failed
@@ -1851,7 +1915,21 @@ class _Runner:
             for segment in remaining:
                 value = data.get(segment.id)
                 if isinstance(value, str) and value.strip():
-                    values[segment.id] = value.strip()
+                    candidate = value.strip()
+                    marker_error = translation_marker_error(
+                        segment.source_text, candidate
+                    )
+                    if marker_error:
+                        issues.append(
+                            {
+                                "type": "marker_mismatch",
+                                "id": segment.id,
+                                "detail": marker_error,
+                            }
+                        )
+                        missing.append(segment)
+                        continue
+                    values[segment.id] = candidate
                 else:
                     missing.append(segment)
             for segment in remaining:
@@ -1951,7 +2029,9 @@ class _Runner:
                 )
             self._emit_progress(75)
 
-    def _apply_review_corrections(self, data: Any, batch: Sequence[Segment]) -> int:
+    def _apply_review_corrections(
+        self, data: Any, batch: Sequence[Segment], *, label: str = "revisión"
+    ) -> int:
         if not isinstance(data, dict):
             raise LightNovelPipelineError("La revisión IA devolvió un formato inesperado.")
         corrected = 0
@@ -1963,7 +2043,18 @@ class _Runner:
                 continue
             segment = by_id.get(segment_id)
             if segment is not None and isinstance(value, str) and value.strip():
-                segment.translation = value.strip()
+                candidate = value.strip()
+                marker_error = translation_marker_error(
+                    segment.source_text, candidate
+                )
+                if marker_error:
+                    self._warn(
+                        f"Se ignoró una corrección de {label} para el segmento "
+                        f"{segment_id} porque no conservaba los marcadores de "
+                        f"imagen ({marker_error})."
+                    )
+                    continue
+                segment.translation = candidate
                 corrected += 1
         return corrected
 
@@ -2028,7 +2119,7 @@ class _Runner:
                                 call_review,
                                 lambda result, batch=batch: (
                                     self._apply_review_corrections(
-                                        result.data, batch
+                                        result.data, batch, label="revisión de nombres"
                                     )
                                 ),
                             )
@@ -2139,7 +2230,7 @@ class _Runner:
                                 call_review,
                                 lambda result, batch=batch: (
                                     self._apply_review_corrections(
-                                        result.data, batch
+                                        result.data, batch, label="QA"
                                     )
                                 ),
                             )

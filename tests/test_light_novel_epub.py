@@ -1,9 +1,10 @@
-"""Pruebas de la integración EPUB del modo novela ligera (Hito 2).
+"""Pruebas de la integración EPUB del modo novela ligera (Hitos 2 y 4).
 
 Construyen un EPUB pequeño con ebooklib (2 capítulos en el TOC, un documento
 con texto fuera del TOC, un nodo con imagen inline y un nodo con furigana) y
-verifican extracción, aplicación segura de traducciones, metadatos, escritura
-atómica/validada y regeneración de NCX/nav. Sin red.
+verifican extracción (sin lecturas furigana y con marcadores de gaiji),
+aplicación segura de traducciones, metadatos, escritura atómica/validada y
+regeneración de NCX/nav. Sin red.
 """
 
 import base64
@@ -48,8 +49,8 @@ PNG_BYTES = base64.b64decode(
 EXPECTED_SOURCES = [
     "Capítulo uno",
     "Primer párrafo.",
-    "Texto con imagen inline.",
-    "漢字かんじ con furigana.",
+    "Texto con [[[IMG:1]]] imagen inline.",
+    "漢字 con furigana.",
     "Capítulo dos",
     "Segundo párrafo.",
     "Cita directa.",
@@ -60,14 +61,12 @@ EXPECTED_SOURCES = [
 
 
 def _full_translations():
-    """Traducciones para todos los nodos salvo el de furigana (id 3).
-
-    Incluye el nodo con imagen (id 2) a propósito: debe omitirse con aviso.
-    """
+    """Traducciones para todos los nodos, preservando el marcador de imagen."""
     return {
         0: "UNO",
         1: "PARRAFO UNO NUEVO",
-        2: "IMAGEN NO APLICADA",
+        2: "IMAGEN [[[IMG:1]]] APLICADA",
+        3: "FURIGANA TRADUCIDO",
         4: "DOS",
         5: "PARRAFO DOS NUEVO",
         6: "CITA NUEVA",
@@ -339,14 +338,13 @@ class ExtractionTests(_EpubTestCase):
         )
         self.assertEqual(len(novela.chapters), 3)
 
-        # Conservador con furigana/rt: no se quita ni se reescribe al extraer.
-        first_soup = novela.chapters[0].soup
-        self.assertIsNotNone(first_soup.find("rt"))
-        self.assertEqual(first_soup.find("rt").get_text(), "かんじ")
-        self.assertIn("かんじ", novela.segments[3].source_text)
-        # El texto conserva los espacios alrededor de etiquetas inline.
+        # Las lecturas rt no llegan al texto a traducir; el texto base sí.
+        self.assertNotIn("かんじ", novela.segments[3].source_text)
+        self.assertIn("漢字", novela.segments[3].source_text)
+        # La imagen inline se representa con un marcador en su posición.
         self.assertEqual(
-            novela.segments[2].source_text, "Texto con imagen inline."
+            novela.segments[2].source_text,
+            "Texto con [[[IMG:1]]] imagen inline.",
         )
 
     def test_one_beautifulsoup_parse_per_content_document(self):
@@ -374,27 +372,27 @@ class ApplyTranslationsTests(_EpubTestCase):
         super().setUp()
         self.novela = extract_light_novel(str(self.src))
 
-    def test_applies_normal_nodes_and_skips_image_node_with_warning(self):
+    def test_applies_markers_restores_images_and_removes_furigana(self):
         chapter0 = self.novela.chapters[0]
-        image_html_before = str(chapter0.soup.find(id="pimg"))
-        ruby_html_before = str(chapter0.soup.find(id="pruby"))
+        images_before = [
+            (img.get("src"), img.get("alt"))
+            for img in chapter0.soup.find_all("img")
+        ]
 
         applied = apply_translations(self.novela, _full_translations())
 
-        # El nodo 2 (imagen) y el 3 (furigana, sin traducción) no se aplican.
-        self.assertEqual(applied, [0, 1, 4, 5, 6, 7, 8, 9])
+        self.assertEqual(applied, list(range(10)))
         self.assertEqual(self.novela.segments[0].translation, "UNO")
         self.assertEqual(self.novela.segments[1].translation, "PARRAFO UNO NUEVO")
-        self.assertIsNone(self.novela.segments[2].translation)
-        self.assertIsNone(self.novela.segments[3].translation)
+        self.assertEqual(
+            self.novela.segments[2].translation, "IMAGEN [[[IMG:1]]] APLICADA"
+        )
+        self.assertEqual(self.novela.segments[3].translation, "FURIGANA TRADUCIDO")
         self.assertEqual(self.novela.segments[4].translation, "DOS")
         self.assertEqual(self.novela.segments[9].translation, "FUERA DEL TOC NUEVO")
 
-        # Aviso de seguridad por la imagen inline, sin duplicar.
-        self.assertEqual(len(self.novela.warnings), 1)
-        warning = self.novela.warnings[0]
-        self.assertIn("Segmento 2", warning)
-        self.assertIn("img", warning)
+        # Sin avisos: los marcadores se restauraron correctamente.
+        self.assertEqual(self.novela.warnings, [])
 
         # Nodos normales: se conserva la etiqueta contenedora y no quedan restos.
         h1 = chapter0.soup.find(id="t1")
@@ -407,14 +405,28 @@ class ApplyTranslationsTests(_EpubTestCase):
         self.assertNotIn("Capítulo uno", serialized0)
         self.assertNotIn("Primer párrafo.", serialized0)
 
-        # Imagen inline y furigana intactos (no se reemplazó su nodo).
-        self.assertEqual(str(chapter0.soup.find(id="pimg")), image_html_before)
+        # La imagen inline se restaura en su lugar, sin dejar el marcador.
         image_node = chapter0.soup.find(id="pimg")
-        self.assertIsNotNone(image_node.find("img"))
+        self.assertEqual(len(image_node.find_all("img")), 1)
         self.assertEqual(image_node.find("img")["src"], "images/gaiji.png")
-        self.assertIn("imagen inline.", image_node.get_text())
-        self.assertEqual(str(chapter0.soup.find(id="pruby")), ruby_html_before)
-        self.assertIsNotNone(chapter0.soup.find(id="pruby").find("rt"))
+        self.assertEqual(image_node.find("img")["alt"], "gaiji")
+        self.assertNotIn("[[[IMG:", str(image_node))
+        self.assertNotIn("[[[IMG:", image_node.get_text())
+        serialized_img = str(image_node)
+        self.assertLess(serialized_img.index("IMAGEN "), serialized_img.index("<img"))
+        self.assertLess(serialized_img.index("<img"), serialized_img.index(" APLICADA"))
+        # El nodo con furigana se tradujo y ya no contiene lecturas rt/rp.
+        ruby_node = chapter0.soup.find(id="pruby")
+        self.assertEqual(ruby_node.get_text(), "FURIGANA TRADUCIDO")
+        self.assertIsNone(ruby_node.find("rt"))
+        self.assertIsNone(ruby_node.find("rp"))
+        self.assertEqual(
+            [
+                (img.get("src"), img.get("alt"))
+                for img in chapter0.soup.find_all("img")
+            ],
+            images_before,
+        )
 
         # Resto de etiquetas traducibles.
         chapter1 = self.novela.chapters[1]
@@ -441,10 +453,13 @@ class ApplyTranslationsTests(_EpubTestCase):
         self.assertIn("PARRAFO UNO NUEVO", content0)
         self.assertNotIn("Primer párrafo.", content0)
         self.assertNotIn("Capítulo uno", content0)
-        self.assertNotIn("IMAGEN NO APLICADA", content0)
+        self.assertIn("IMAGEN", content0)
+        self.assertIn("APLICADA", content0)
         self.assertIn("<img", content0)
         self.assertIn("gaiji.png", content0)
-        self.assertIn("<rt>かんじ</rt>", content0)
+        self.assertNotIn("imagen inline.", content0)
+        self.assertNotIn("かんじ", content0)
+        self.assertNotIn("<rt>", content0)
         content1 = chapter1.item.get_content().decode("utf-8")
         self.assertIn("CITA NUEVA", content1)
         self.assertNotIn("Cita directa.", content1)
@@ -487,6 +502,63 @@ class ApplyTranslationsTests(_EpubTestCase):
         content = self.novela.chapters[0].item.get_content().decode("utf-8")
         self.assertIn("&lt;b&gt;NO&lt;/b&gt;", content)
         self.assertNotIn("<b>NO</b>", content)
+
+    def test_translation_missing_or_wrong_marker_is_not_applied(self):
+        image_node = self.novela.chapters[0].soup.find(id="pimg")
+        image_html_before = str(image_node)
+        cases = [
+            ("IMAGEN SIN MARCADOR", "falta"),
+            ("A [[[IMG:1]]] B [[[IMG:1]]]", "repite"),
+            ("A [[[IMG:2]]] B", "desconocido"),
+            ("[[[IMG:1]]]", "vac"),
+        ]
+        for translation, expected_word in cases:
+            with self.subTest(translation=translation):
+                novela = extract_light_novel(str(self.src))
+                node = novela.chapters[0].soup.find(id="pimg")
+                before = str(node)
+                images_before = [
+                    (img.get("src"), img.get("alt"))
+                    for img in novela.chapters[0].soup.find_all("img")
+                ]
+                applied = apply_translations(novela, {2: translation})
+                self.assertEqual(applied, [])
+                self.assertIsNone(novela.segments[2].translation)
+                self.assertEqual(str(node), before)
+                self.assertEqual(
+                    [
+                        (img.get("src"), img.get("alt"))
+                        for img in novela.chapters[0].soup.find_all("img")
+                    ],
+                    images_before,
+                )
+                self.assertTrue(
+                    any(
+                        "Segmento 2" in warning
+                        and "marcador" in warning.lower()
+                        and expected_word in warning.lower()
+                        for warning in novela.warnings
+                    ),
+                    novela.warnings,
+                )
+
+    def test_stray_marker_in_segment_without_images_is_not_applied(self):
+        applied = apply_translations(
+            self.novela, {1: "TEXTO [[[IMG:1]]] INESPERADO"}
+        )
+        self.assertEqual(applied, [])
+        self.assertIsNone(self.novela.segments[1].translation)
+        self.assertEqual(
+            self.novela.chapters[0].soup.find(id="p1").get_text(),
+            "Primer párrafo.",
+        )
+        self.assertTrue(
+            any(
+                "marcador" in warning.lower() and "inesperado" in warning.lower()
+                for warning in self.novela.warnings
+            ),
+            self.novela.warnings,
+        )
 
     def test_apply_rebuilds_missing_node_map_for_manually_built_books(self):
         # Simula un LightNovelEpub reconstruido sin el mapa interno de nodos.
@@ -653,17 +725,20 @@ class WriteTests(_EpubTestCase):
             [value for value, _attrs in metadata["publisher"]], [PUBLISHER]
         )
 
-        # Contenido traducido; imagen, furigana y nodos omitidos intactos.
+        # Contenido traducido; imagen restaurada y furigana fuera.
         content0 = _zip_text(out, "chap_01.xhtml")
         self.assertIn("UNO", content0)
         self.assertIn("PARRAFO UNO NUEVO", content0)
         self.assertNotIn("Capítulo uno", content0)
         self.assertNotIn("Primer párrafo.", content0)
-        self.assertNotIn("IMAGEN NO APLICADA", content0)
+        self.assertIn("IMAGEN", content0)
+        self.assertIn("APLICADA", content0)
         self.assertIn("<img", content0)
         self.assertIn("gaiji.png", content0)
-        self.assertIn("imagen inline.", content0)
-        self.assertIn("<rt>かんじ</rt>", content0)
+        self.assertNotIn("imagen inline.", content0)
+        self.assertNotIn("<rt>", content0)
+        self.assertNotIn("かんじ", content0)
+        self.assertNotIn("[[[IMG:", content0)
 
         content1 = _zip_text(out, "chap_02.xhtml")
         self.assertIn("DOS", content1)
